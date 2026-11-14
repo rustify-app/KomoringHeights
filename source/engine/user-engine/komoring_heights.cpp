@@ -271,8 +271,12 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
         } else if (tl_thread_id == 0) {
           proven_len_ = len;
           best_moves_ = GetMatePath(n, len, true);
-          const auto final_result = SearchResult::MakeFinal<true>(n.OrHand(), len - 1, result.Amount());
-          pv_list_.Update(best_moves_[0], final_result, 0, best_moves_);
+          // 手順を組み立てられないこと（GetBestMove* が MOVE_NONE を返す）があるので、空なら PV を更新しない。
+          // 空のまま best_moves_[0] を読むとアクセス違反で落ちる（双玉の11手詰などで再現）
+          if (!best_moves_.empty()) {
+            const auto final_result = SearchResult::MakeFinal<true>(n.OrHand(), len - 1, result.Amount());
+            pv_list_.Update(best_moves_[0], final_result, 0, best_moves_);
+          }
           score_ = old_score;
           min_len_proven_ = result.Dn() == 0;
         }

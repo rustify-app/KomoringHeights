@@ -30,6 +30,11 @@ KomoringHeights の df-pn は無駄合も有効な応手として数えるので
 - **解答木**（JSON の `tree`）: 解答を1本の手順でなく木で返す。攻方手番では残り手数以内に詰む王手を全て、玉方手番では無駄合を除く最長の応手（駒余りにならない応手があればそれだけ）を展開する。同じ升への合で続きが同じものは最も安い駒の1つにまとめ、他の駒は `also` に並べる。各手番で `answer` の手を先頭に置く。`user tsume_answer_tree <最大ノード数> [ms]` で予算を決め（既定 300 ノード、ms 省略時は全体 df-pn ms）、超えた分は展開せず `truncated: true` / `cut: true` とする。`answer` の手順は予算に関係なく展開する。0 ノードで木を出力しない。時間内に詰むか判定できなかった手は `unknown: true`（`mate: -1`）で残し、その数を `unresolved` に出す（複数スレッドでは短い df-pn が判定できずに終わることがあるので、木を使うなら Threads 1 を勧める）
 - **余詰**: 作意（合法でなければ求めた解）の最終手以外の攻方手番で、他の王手が残り手数以内に詰むかを調べる。合駒なしでも詰まなければ詰まないと判定し、詰めばルール上の手数を求める
 
+`tsume_verify`（全幅）との違い: `tsume_verify` は同手数の玉方の応手のうち最初に見つけたものを本手順とし、その手順上の
+別の詰みも余詰として数えます。`tsume_answer` は詰将棋ルールどおり、同手数なら攻方の駒が余らない手順を本手順とし、
+駒余りになる変化の中の別詰は数えません。そのため `tsume_compose` の作品（`tsume_answer` で検証）が `tsume_verify` では
+`perfect:false` になることがあります。
+
 df-pn の呼び出しは全て手数上限付きで行い、時間切れで判定できなかった部分問題は `unknown` として報告します（`info string [tsume_answer] unresolved ...`）。結果は `info string tsume_answer {...}` の JSON で、`rawMatePly`（df-pn 単体の手数）、`matePly` / `usi`（ルール上の解）、`intendedLegal` / `sameAsIntended`、`alternatives`（余詰・早詰・未解決）、`pieceSurplus`、`perfect` を含みます。残り手数より長い別詰（迂回を含む）は調べません。
 
 KIF（局面図+作意）をまとめて検査するには:
@@ -50,10 +55,16 @@ user tsume_load <JSONLファイル> [上限手数] [上限ノード数]
 ## 生成と手数延長
 
 ```text
+user tsume_compose <7以上の奇数手数> [件数] [SFENファイル] [テーマ] [1問あたり秒] [乱数seed]
+user tsume_compose_from <種SFENファイル> <手数> [件数] [SFENファイル] [テーマ] [1問あたり秒] [乱数seed]
 user tsume_generate <7以上の奇数手数> [件数] [SFENファイル]
 user tsume_batch_generate <開始手数> <終了手数> <step> [各件数] [SFENファイル]
 user tsume_extend <件数> <上限手数> <上限ノード数> <JSONLファイル>
 ```
+
+`tsume_compose` は短い完全作から玉方の応手と攻方の王手を1組ずつ戻して（逆算）手数を伸ばし、各段階を
+`tsume_answer` と同じ df-pn の判定で完全作か確かめます。全幅検証が終わらない 11 手以上でも作れます。
+`tsume_generate` / `tsume_batch_generate` も 11 手以上は `tsume_compose` で作ります。詳しくは [USI コマンド](mode.md#user-tsume_compose)。
 
 生成器は候補を df-pn で絞った後、全幅検証、一意性、駒余り、不要駒、正規化後の再検証を通過した作品だけを保存します。SFENファイルと同時に `<ファイル名>.jsonl` が保存されます。`tsume_extend` は現在局面に駒の追加・削除・移動・駒種変更・成不成変更・玉移動を加え、複数の完全作候補を保存します。各レコードには親ID、差分、変更前後の手数、類似度と延長理由が含まれます。
 

@@ -77,7 +77,8 @@
 
 - **`proof`**: `mate` / `nomate` / `repetition` / `unknown`
 - **`matePly`**: 詰み手数
-- **`nodes`**: `ExhaustiveVerifier` が展開したノード数
+- **`verifier`**: 完全性の検証方法。`exhaustive`（全幅探索 `ExhaustiveVerifier`）か `dfpn`（`tsume_compose` が使う `tsume_answer` の判定）
+- **`nodes`**: `ExhaustiveVerifier` が展開したノード数（`verifier` が `dfpn` のときは df-pn の呼び出し回数）
 - **`complete`**: 全探索が上限内で完結したか
 - **`unique`**: 攻方初手唯一（余詰なし）
 - **`alternativeMate`** / **`shorterMate`**: 別解・短手数解の有無
@@ -118,6 +119,27 @@
 - **`parentDiff`**: 差分の種類（駒移動 / 除去 / 種変更 / 成トグル / …）
 - **`extensionReason`**: 拡張理由（王手追加 / 逃げ道追加 / …）
 
+### 技巧の内訳（`aestheticMetrics`）
+
+従来の項目（`sacrifices`, `discoveredChecks`, `nonPromotions` など）に加えて次を出力します。
+
+| フィールド | 意味 |
+|---|---|
+| `interpositions` | 作意上の玉方の合駒（打ち合・移動合）。作意に無駄合は現れないので全て有効な合 |
+| `middleInterpositions` | そのうち中合（玉と離れた升への合） |
+| `semanticChecked` | 以下の4項目を df-pn で調べたか（`tsume_compose` の作品は true） |
+| `limitedDrops` | 限定打（同じ直線上の他の距離に打つと詰まない飛・角・香の打） |
+| `distantDrops` | 遠打（限定打のうち、より玉に近い升にも打てるもの） |
+| `limitedNonPromotions` | 限定不成（成ると王手にならないか詰まない不成） |
+| `probes` | 打診（取る・取らないのどちらも本当の抵抗で、攻方の次の手が変わる打） |
+
+`techniques` 配列には対応する名前（`interposition`, `middle interposition`, `limited drop`, `distant drop`,
+`limited non-promotion`, `probe`）が入ります。
+
+### 創作の記録（`tsume_compose` 由来）
+
+- **`notes`**: 種（テンプレート名か `random`）と、各段で戻した手の種類（`sacrifice R (king takes) / undo-drop B` など）
+
 ### `aestheticPass` / `aestheticReasons`
 
 - `aestheticPass == true` なら SFEN 側にも問題が保存される
@@ -157,6 +179,8 @@ y = [r["scores"]["aestheticScore"] for r in aesthetic]
 ```
 
 ## JSON 出力の履歴（コミット履歴より）
+
+- `tsume_compose` — `verifier`、合駒・中合・限定打・遠打・限定不成・打診の内訳、`human` の玉の表記（`K`）を追加。成駒の移動を不成に数えないよう修正
 
 - `ec3dcc0b` — JSON プレフィックス修正 + `batch_eval` で全検証なしに X 変数を収集可能に
 - `36c4b69a` — X5〜X10 を JSON 出力に追加

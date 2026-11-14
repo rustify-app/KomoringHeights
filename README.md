@@ -26,6 +26,19 @@ USIプロトコルの検討機能（`go ...`）および詰将棋解答機能（
 
 詳細なエンジンオプションについては [EngineOptions](source/engine/user-engine/docs/EngineOptions.txt) を参照してください。
 
+### 詰将棋の創作
+
+`user tsume_compose` で、短い完全作から逆算して指定手数の詰将棋を作れます（11 手以上も可）。
+各段階は df-pn による詰将棋ルールの検証（余詰・早詰・駒余りなし、無駄合は応手に数えない）を通ったものだけです。
+
+```sh
+python tools/tsume_compose.py source/KomoringHeights-by-gcc.exe --ply 11 --count 3 --theme sacrifice --out works
+# works/ に作品ごとの KIF と一覧 summary.md ができる
+```
+
+テーマは `any` / `sacrifice` / `interposition` / `non-promotion` / `discovered` / `limited-drop` / `probe`。
+コマンドの詳細は [USI コマンド](docs/idea/mode.md#user-tsume_compose) を参照してください。
+
 ## How to Build
 
 ソースからビルドするには以下のコマンドを使用します。

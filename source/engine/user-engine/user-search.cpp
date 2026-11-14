@@ -1,3 +1,6 @@
+#include <cmath>
+#include <map>
+#include <optional>
 #include <random>
 #include <unordered_set>
 
@@ -12,8 +15,21 @@
 #if defined(USER_ENGINE)
 
 namespace {
-/// 探索器。[0] は通常用、[1] は tsume_answer の合駒割引（下界）探索用で、置換表を分けて持つ。
-komori::KomoringHeights g_searchers[2];
+/// 探索器。[0] は通常用、[1] は tsume_answer の合駒割引（下界）探索用、[2] は手順を取り出せなかった探索を
+/// 空の置換表でやり直す用（RunDfpn）。置換表を分けて持つ。
+komori::KomoringHeights g_searchers[3];
+/// やり直し用の探索器 g_searchers[2] の置換表[MB]
+constexpr std::uint64_t kRetrySearcherHashMb = 64;
+
+/// 全ての探索器を option で初期化する（やり直し用は小さい置換表）
+void InitSearchers(const komori::EngineOption& option) {
+  const auto threads = static_cast<std::uint32_t>(Threads.size());
+  g_searchers[0].Init(option, threads);
+  g_searchers[1].Init(option, threads);
+  komori::EngineOption retry = option;
+  retry.hash_mb = std::min(option.hash_mb, kRetrySearcherHashMb);
+  g_searchers[2].Init(retry, threads);
+}
 komori::KomoringHeights* g_active_searcher = &g_searchers[0];
 komori::KomoringHeights& Searcher() { return *g_active_searcher; }
 komori::EngineOption g_option;
@@ -66,6 +82,845 @@ void PrintResult(bool is_mate_search, LoseKind kind, const std::string& pv_moves
 }
 
 // -----------------------------------------------------------------------
+// 完全作解答モード（df-pn ベース）
+//
+// 全幅検証（tsume_verify）は長手数で現実的な時間に終わらないため、KomoringHeights の
+// df-pn を部分問題の判定に使う。df-pn 自体は無駄合を有効な応手として数えるので、
+// その手数は詰将棋ルールの手数の上界にしかならない。そこで
+//   1. 玉方の打ち合（王手している飛び駒と玉の間への打）は、取った後に取った駒を
+//      使わずに詰むなら無駄合として応手から外す
+//   2. 玉方ノードでは残った応手の詰み手数を上界の大きい順に再帰的に求め、最長を選ぶ
+//      （上界が現在の最長以下になった時点で打ち切る）
+// として詰将棋ルールでの解を求め、作意（なければ求めた解）上の最終手以外の攻方手番で
+// 他の王手が残り手数以内に詰むかを調べて余詰を判定する。
+// -----------------------------------------------------------------------
+
+struct DfpnOutcome {
+  komori::NodeState state{komori::NodeState::kUnknown};
+  int len{-1};  // 証明された手数（下界モードでは合駒を2手割り引いた手数）
+  std::vector<Move> moves;
+  bool min_proven{false};
+};
+
+/// 手順が合法な詰み手順か。final_check が false なら最終局面の応手の有無は調べない。
+bool IsValidMatePath(Position& p, const std::vector<Move>& moves, bool or_root, bool no_drops = false,
+                     bool final_check = true) {
+  if (moves.size() % 2 != (or_root ? 1u : 0u)) return false;
+  std::vector<StateInfo> st(moves.size());
+  std::size_t made = 0;
+  bool valid = true;
+  for (; made < moves.size(); ++made) {
+    const Move m = moves[made];
+    const bool attacker = (made % 2 == 0) == or_root;
+    if (!p.pseudo_legal_s<true>(m) || !p.legal(m) || (attacker && !p.gives_check(m))) { valid = false; break; }
+    p.do_move(m, st[made]);
+  }
+  if (valid && final_check) {
+    // 無駄合判定中は、残る応手が王手駒と玉の間への打ち合だけなら詰み（df-pn が無駄合と判定済み）
+    const Bitboard checkers = p.checkers();
+    Bitboard between{};
+    if (checkers.pop_count() == 1) {
+      Bitboard tmp = checkers;
+      between = between_bb(p.king_square(p.side_to_move()), tmp.pop());
+    }
+    for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
+      const bool futile_drop = komori::g_futile_interposition && is_drop(ext.move) && between.test(to_sq(ext.move));
+      if (!(no_drops && is_drop(ext.move)) && !futile_drop) { valid = false; break; }
+    }
+  }
+  while (made-- > 0) p.undo_move(moves[made]);
+  return valid;
+}
+
+DfpnOutcome RunDfpn(const std::string& sfen, std::uint64_t time_ms, int max_len = 0, bool no_drops = false);
+
+/// 読みの量の計測結果。空の置換表から df-pn で解いたときの結果と探索局面数
+struct EffortResult {
+  komori::NodeState state{komori::NodeState::kUnknown};
+  std::uint64_t nodes{0};
+};
+EffortResult MeasureEffort(const std::string& sfen, std::uint64_t time_ms);
+
+/// 途中で切れた PV を直す。pv の先頭から合法に指せる所まで進め、その局面から残り（proven_len まで）を
+/// df-pn で解き直してつなぐ。つないだ手順が詰み手順になっていれば返す。
+std::optional<std::vector<Move>> RepairPv(const std::string& sfen, const std::vector<Move>& pv, int proven_len,
+                                          std::uint64_t time_ms) {
+  Position q;
+  StateListPtr qs(new StateList(1));
+  q.set(sfen, &qs->back(), Threads.main());
+  const bool or_root = IsPosOrNode(q);
+  std::vector<StateInfo> st(pv.size());
+  std::size_t k = 0;
+  for (; k < pv.size(); ++k) {
+    const Move m = pv[k];
+    const bool attacker = (k % 2 == 0) == or_root;
+    if (!q.pseudo_legal_s<true>(m) || !q.legal(m) || (attacker && !q.gives_check(m))) break;
+    q.do_move(m, st[k]);
+  }
+  if (k == 0 || static_cast<int>(k) >= proven_len) return std::nullopt;
+  const auto rest = RunDfpn(q.sfen(), time_ms, proven_len - static_cast<int>(k));
+  if (rest.state != komori::NodeState::kProven) return std::nullopt;
+  std::vector<Move> joined(pv.begin(), pv.begin() + static_cast<std::ptrdiff_t>(k));
+  joined.insert(joined.end(), rest.moves.begin(), rest.moves.end());
+  Position r;
+  StateListPtr rs(new StateList(1));
+  r.set(sfen, &rs->back(), Threads.main());
+  if (!IsValidMatePath(r, joined, or_root)) return std::nullopt;
+  return joined;
+}
+
+/// 局面を空の置換表から df-pn で解き、探索した局面数を返す（手番側が詰ませる側なら詰み、受ける側なら
+/// 「詰まないこと」の証明に要した読みの量）。他の探索の置換表の影響を受けないよう、やり直し用の探索器を空にして使う。
+EffortResult MeasureEffort(const std::string& sfen, std::uint64_t time_ms) {
+  komori::g_discount_defender_drops = false;
+  g_option.max_mate_len = 0;
+  g_active_searcher = &g_searchers[2];
+  Searcher().Clear();
+  Searcher().UpdateOption(g_option);
+  Position p;
+  StateListPtr states(new StateList(1));
+  p.set(sfen, &states->back(), Threads.main());
+  Search::LimitsType limits;
+  limits.mate = static_cast<int>(std::max<std::uint64_t>(1, time_ms));
+  Time.reset();
+  Threads.start_thinking(p, states, limits, false);
+  Threads.main()->wait_for_search_finished();
+  EffortResult r;
+  r.state = g_search_result;
+  r.nodes = Threads.nodes_searched();
+  g_active_searcher = &g_searchers[0];
+  return r;
+}
+
+/// df-pn を1回実行する。max_len > 0 ならその手数以内の詰みだけを探す。
+DfpnOutcome RunDfpn(const std::string& sfen, std::uint64_t time_ms, int max_len, bool no_drops) {
+  // no_drops: 下界モード。玉方の打ちを2手少なく数える（無駄合を除いた手数の下界）
+  komori::g_discount_defender_drops = no_drops;
+  const bool saved_futile = komori::g_futile_interposition;
+  if (no_drops) komori::g_futile_interposition = false;  // 割引モードでは無駄合判定は不要
+  g_option.max_mate_len = max_len;
+  // 合駒あり／なしで結果の意味が違うので置換表を分ける。同じモード同士では置換表を使い回す
+  // （証明は手順を並べ直して確認するので、別局面の証明が紛れても誤りにはならない）。
+  g_active_searcher = &g_searchers[no_drops ? 1 : 0];
+  Searcher().UpdateOption(g_option);
+  Position p;
+  auto search = [&](std::uint64_t ms) {
+    StateListPtr states(new StateList(1));
+    p.set(sfen, &states->back(), Threads.main());
+    Search::LimitsType limits;
+    limits.mate = static_cast<int>(std::max<std::uint64_t>(1, ms));
+    Time.reset();
+    Threads.start_thinking(p, states, limits, false);
+    Threads.main()->wait_for_search_finished();
+  };
+  search(time_ms);
+  DfpnOutcome out;
+  out.state = g_search_result;
+  if (out.state == komori::NodeState::kProven && no_drops) {
+    // 下界モードでは PV を作らないので手数だけを使う
+    out.len = static_cast<int>(Searcher().ProvenLen().Len());
+    out.min_proven = Searcher().MinLengthProven();
+  } else if (out.state == komori::NodeState::kProven) {
+    out.moves = Searcher().BestMoves();
+    out.len = static_cast<int>(out.moves.size());
+    out.min_proven = Searcher().MinLengthProven();
+    // 時間切れ間際に不正な証明が返ることがあるので、手順を並べ直して詰みを確認する
+    if (!IsValidMatePath(p, out.moves, IsPosOrNode(p))) {
+      const int proven_len = static_cast<int>(Searcher().ProvenLen().Len());
+      auto pv = std::move(out.moves);
+      out.moves.clear();
+      out.min_proven = false;
+      out.state = komori::NodeState::kUnknown;
+      // 詰みは証明できても手順が途中で切れることがある（"Failed to detect PV"。無駄合判定や手数上限つきの探索で
+      // 起きやすい）。切れた所から残りを解き直してつなぐ。
+      if (auto repaired = RepairPv(sfen, pv, proven_len, time_ms)) {
+        out.state = komori::NodeState::kProven;
+        out.moves = std::move(*repaired);
+        out.len = static_cast<int>(out.moves.size());
+      } else {
+        // 置換表を他の部分問題（手数上限や無駄合判定の手数が違う探索）と共有していることが原因のこともあるので、
+        // 空の置換表の探索器でやり直す。
+        g_option.max_mate_len = max_len;
+        g_active_searcher = &g_searchers[2];
+        Searcher().Clear();
+        Searcher().UpdateOption(g_option);
+        search(time_ms);
+        if (g_search_result == komori::NodeState::kProven) {
+          auto moves = Searcher().BestMoves();
+          const int len2 = static_cast<int>(Searcher().ProvenLen().Len());
+          const bool min2 = Searcher().MinLengthProven();
+          if (!IsValidMatePath(p, moves, IsPosOrNode(p))) {
+            auto fixed = RepairPv(sfen, moves, len2, time_ms);
+            moves = fixed ? std::move(*fixed) : std::vector<Move>{};
+          }
+          if (!moves.empty()) {
+            out.state = komori::NodeState::kProven;
+            out.len = static_cast<int>(moves.size());
+            out.min_proven = min2;
+            out.moves = std::move(moves);
+          }
+        } else if (g_search_result == komori::NodeState::kDisproven ||
+                   g_search_result == komori::NodeState::kRepetition) {
+          out.state = g_search_result;  // 空の置換表では詰まなかった（元の証明が誤り）
+        }
+      }
+    }
+  }
+  komori::g_discount_defender_drops = false;
+  komori::g_futile_interposition = saved_futile;
+  g_active_searcher = &g_searchers[0];
+  if (out.state == komori::NodeState::kUnknown) {
+    sync_cout << "info string [tsume_answer] unresolved " << sfen << " max_len=" << max_len
+              << (no_drops ? " no_drops" : "") << sync_endl;
+  }
+  return out;
+}
+
+bool HasSurplusAfter(Position& root, const std::vector<Move>& line) {
+  std::vector<StateInfo> st(line.size());
+  for (std::size_t i = 0; i < line.size(); ++i) root.do_move(line[i], st[i]);
+  const bool surplus = root.hand_of(BLACK) != HAND_ZERO;
+  for (auto it = line.rbegin(); it != line.rend(); ++it) root.undo_move(*it);
+  return surplus;
+}
+
+/// false なら tsume_answer で余詰検証（作意途中の別の王手の探索）を省き、解答だけを求める
+bool g_answer_check_alternatives = true;
+
+const char* NodeStateName(komori::NodeState s) {
+  switch (s) {
+    case komori::NodeState::kProven: return "mate";
+    case komori::NodeState::kDisproven: return "nomate";
+    case komori::NodeState::kRepetition: return "repetition";
+    default: return "unknown";
+  }
+}
+
+/// 詰将棋ルールで組み立てた解答手順
+struct AnswerLine {
+  std::vector<Move> moves;
+  bool surplus{false};  ///< 詰め上がりで攻方の持駒が余る
+  bool ok{false};       ///< 手順を組み立てられた
+};
+
+/// 変同（同手数・駒余りなしの応手が複数ある玉方手番）
+struct Hendou {
+  int ply;                       ///< 手目（1 始まり）
+  std::vector<Move> prefix;      ///< その手番までの手順
+  std::vector<AnswerLine> lines; ///< 同手数の各応手からの手順
+};
+
+/// 同手数・駒余りなしで並んだ玉方の応手の優先度（大きいほど優先）。攻方の駒を取る手（大駒ほど優先）、
+/// 次に合駒でない手、最後に安い駒の打ち合。どの合駒でも同じ手順で詰むなら解答は最も安い駒で示す
+/// （生成順のままだと飛車合が選ばれ、不自然な解答になる）。
+int ReplyRank(const Position& p, Move m) {
+  static constexpr int kValue[] = {0, 1, 2, 3, 4, 6, 7, 5, 0};  // -, 歩, 香, 桂, 銀, 角, 飛, 金, 玉
+  int rank = 0;
+  if (!is_drop(m) && p.piece_on(to_sq(m)) != NO_PIECE) {
+    const PieceType pt = raw_type_of(p.piece_on(to_sq(m)));
+    rank += 100 + kValue[pt] * 10 + (type_of(p.piece_on(to_sq(m))) != pt ? 5 : 0);
+  }
+  if (is_drop(m)) rank -= kValue[move_dropped_piece(m)];
+  else rank += 1;
+  return rank;
+}
+
+/// 解答木のノード。攻方の手の子は玉方の応手、玉方の手の子は攻方の詰め手。
+struct TreeNode {
+  Move move{MOVE_NONE};
+  int mate{0};             ///< この手を指した後、詰みまでの手数（詰め上がりの手は 0）
+  bool surplus{false};     ///< この手以降、攻方が持駒を余らせて詰められる
+  bool cut{false};         ///< 予算切れで、この手以降を展開していない
+  bool unknown{false};     ///< 時間内に詰むか判定できなかった手（mate は -1。木が不完全なことを示す）
+  std::vector<Move> also;  ///< 同じ升への別の駒の合で、続きが全く同じもの（安い順）
+  std::vector<TreeNode> next;
+};
+
+/// 解答木の予算（user tsume_answer_tree <max_nodes> [ms]）。max_nodes が 0 なら木を出力しない。
+/// ms が 0 なら tsume_answer の全体 df-pn ms を使う。解答手順（usi/answer）は予算に関係なく必ず展開する。
+std::size_t g_tree_max_nodes = 300;
+std::uint64_t g_tree_ms = 0;
+
+void WriteTree(std::ostream& os, const std::vector<TreeNode>& nodes) {
+  os << '[';
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (i) os << ',';
+    const TreeNode& n = nodes[i];
+    os << "{\"usi\":\"" << USI::move(n.move) << "\",\"mate\":" << n.mate;
+    if (!n.also.empty()) {
+      os << ",\"also\":[";
+      for (std::size_t j = 0; j < n.also.size(); ++j) os << (j ? "," : "") << '"' << USI::move(n.also[j]) << '"';
+      os << ']';
+    }
+    if (n.surplus) os << ",\"surplus\":true";
+    if (n.cut) os << ",\"cut\":true";
+    if (n.unknown) os << ",\"unknown\":true";
+    if (!n.next.empty()) {
+      os << ",\"next\":";
+      WriteTree(os, n.next);
+    }
+    os << '}';
+  }
+  os << ']';
+}
+
+/// RunAnswer の入力
+struct AnswerParams {
+  std::uint64_t node_ms{3000};             ///< 部分問題1つあたりの df-pn 時間
+  std::uint64_t raw_ms{30000};             ///< 全体の df-pn 時間
+  std::vector<std::string> intended_usi;   ///< 作意（空なら求めた解で余詰を調べる）
+  bool check_alternatives{true};           ///< 余詰を調べる
+  std::size_t tree_max_nodes{0};           ///< 解答木の最大ノード数（0: 木を作らない）
+  std::uint64_t tree_ms{0};                ///< 解答木の時間（0: raw_ms）
+  int max_len{0};                          ///< >0 なら、この手数以内の詰みだけを探す（生成用の打ち切り）
+  /// >=0 なら、余詰を調べるのは作意の最初の alt_check_plies 手（攻方手番）までにする。逆算で後半が検証済みの
+  /// 作意と同じときに使う（同じ局面・同じ残り手数なので、後半の余詰は調べ直さなくてよい）。
+  int alt_check_plies{-1};
+  /// >0 なら全体の時間上限[ms]。超えたら残りの部分問題は「判定できなかった」として扱い、すぐに終える
+  /// （同手数の応手が多いと解答の組み立てで部分問題が爆発的に増えることがあるため。生成用）
+  std::uint64_t budget_ms{0};
+  /// true なら最初の余詰（または判定できない分岐）が見つかった所で余詰の検査をやめる（完全作かどうかだけ知りたいとき）
+  bool stop_at_first_alternative{false};
+};
+
+/// RunAnswer の結果のうち、生成器が使う部分
+struct AnswerSummary {
+  bool valid{false};                 ///< 局面が詰将棋として有効
+  std::string sfen;                  ///< 完全駒集合を補った SFEN
+  komori::NodeState status{komori::NodeState::kUnknown};
+  int mate_ply{-1};                  ///< 無駄合を除いた df-pn の手数
+  bool min_proven{false};
+  bool answer_ok{false};
+  std::vector<Move> answer;          ///< 詰将棋ルールで組み立てた解答手順
+  bool answer_surplus{false};
+  std::vector<Hendou> hendou;        ///< 変同
+  struct Alternative {
+    int ply;                         ///< 手目（1 始まり）
+    Move move;
+    std::string kind;                ///< shorter / alternative / promotion-nonlimited / unknown
+    int mate_ply;
+  };
+  std::vector<Alternative> alternatives;
+  int alternative_count{0}, unresolved_count{0};
+  bool surplus{false}, length_ok{false}, perfect{false};
+  bool over_budget{false};           ///< 時間上限に達して打ち切った
+  std::uint64_t dfpn_calls{0};
+  long long time_ms{0};
+};
+
+/// 詰将棋ルールで解き、余詰を調べる。tsume_answer の JSON（info string を除く本体）を返す。
+std::string RunAnswer(const std::string& input_sfen, const AnswerParams& params, AnswerSummary* summary = nullptr) {
+  const std::uint64_t node_ms = params.node_ms, raw_ms = params.raw_ms;
+  const std::vector<std::string>& intended_usi = params.intended_usi;
+  AnswerSummary local_summary;
+  AnswerSummary& sum = summary ? *summary : local_summary;
+  sum = AnswerSummary{};
+
+  bool double_king = false;
+  {
+    Position probe;
+    StateListPtr probe_states(new StateList(1));
+    probe.set(input_sfen, &probe_states->back(), Threads.main());
+    double_king = probe.king_square(probe.side_to_move()) != SQ_NB;
+  }
+  const std::string sfen = komori::detail::CompleteDefenderReserve(input_sfen, double_king);
+  sum.sfen = sfen;
+  std::ostringstream json;
+  json << "{\"sfen\":\"" << sfen << "\"";
+
+  Position root;
+  StateListPtr root_states(new StateList(1));
+  root.set(sfen, &root_states->back(), Threads.main());
+  if (const auto err = komori::ValidateTsumePosition(root); !err.empty()) {
+    json << ",\"status\":\"invalid\",\"error\":\"" << komori::tsume::detail::EscapeJson(err) << "\"}";
+    return json.str();
+  }
+  sum.valid = true;
+
+  const auto saved_option = g_option;
+  const bool saved_silent = g_tsume_gen_silent;
+  komori::EngineOption quiet = g_option;
+  quiet.silent = true;
+  quiet.pv_interval = std::numeric_limits<std::uint64_t>::max() / 2;
+  quiet.post_search_level = komori::PostSearchLevel::kMinLength;
+  quiet.root_is_and_node_if_checked = true;
+  g_option = quiet;
+  InitSearchers(quiet);
+  g_tsume_gen_silent = true;
+
+  const auto start = std::chrono::steady_clock::now();
+  // 無駄合を応手として数えない df-pn で解く（詰将棋ルールでの最短手数・最長抵抗）
+  komori::g_futile_interposition = true;
+  std::uint64_t dfpn_calls = 0;
+  bool over_budget = false;
+  auto out_of_budget = [&]() {
+    if (params.budget_ms > 0 && !over_budget &&
+        std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(params.budget_ms))
+      over_budget = true;
+    return over_budget;
+  };
+  auto dfpn = [&](const std::string& s, std::uint64_t ms, int max_len) {
+    if (out_of_budget()) return DfpnOutcome{};
+    ++dfpn_calls;
+    auto out = RunDfpn(s, ms, max_len);
+    if (out.state == komori::NodeState::kUnknown) out = RunDfpn(s, ms * 4, max_len);
+    return out;
+  };
+
+  // 上限なしの探索は無駄合判定用の局面 V にも上限がなくなって遅い。そこでまず無駄合判定なしの df-pn で
+  // 手数の上界（無駄合も応手に数えた手数）を求め、その上限で無駄合判定ありの探索をする。
+  // 最短性（それより短い詰みがないこと）は MinLength の余詰探索で残り時間の範囲で証明する。
+  DfpnOutcome solved;
+  bool uncertain = false;
+  {
+    komori::g_futile_interposition = false;
+    const auto upper = RunDfpn(sfen, raw_ms / 4, params.max_len);
+    ++dfpn_calls;
+    // 無駄合判定なしの結果（無駄合を応手に数えた不詰など）が混ざらないよう置換表を消す
+    g_searchers[0].Clear();
+    komori::g_futile_interposition = true;
+    const int bound = upper.state == komori::NodeState::kProven ? static_cast<int>(upper.moves.size())
+                                                                 : params.max_len;
+    komori::g_futile_probe_len = bound > 0 ? bound : 31;  // 解答の組み立て直しの上限に使う
+    solved = dfpn(sfen, raw_ms, bound);
+    uncertain = solved.state == komori::NodeState::kProven && !solved.min_proven;
+  }
+  if (uncertain && solved.state == komori::NodeState::kProven) json << ",\"minLengthUncertain\":true";
+  const int mate_ply = solved.state == komori::NodeState::kProven ? static_cast<int>(solved.moves.size()) : -1;
+  json << ",\"status\":\"" << NodeStateName(solved.state) << "\",\"matePly\":" << mate_ply
+       << ",\"minLengthProven\":" << (solved.min_proven ? "true" : "false")
+       << ",\"usi\":\"" << komori::ToString(solved.moves) << "\"";
+
+  // 玉方は最長手順を選び、同手数なら攻方の持駒が余らない手順を選ぶ（詰将棋ルール）。
+  // df-pn の手順はこのタイブレークをしないので、玉方手番ごとに最長の応手を全て調べ直して組み立てる。
+  std::vector<Hendou> hendou;
+  // 打ち合 m（玉方手番の pos で）が無駄合か: 取って駒を返した局面が詰むか
+  auto is_futile_drop = [&](Position& p, Move m) {
+    if (!is_drop(m)) return false;
+    const Bitboard checkers = p.checkers();
+    if (checkers.pop_count() != 1) return false;
+    Bitboard tmp = checkers;
+    if (!between_bb(p.king_square(p.side_to_move()), tmp.pop()).test(to_sq(m))) return false;
+    StateInfo s1;
+    p.do_move(m, s1);
+    bool futile = false;
+    for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
+      const Move c = ext.move;
+      if (is_drop(c) || to_sq(c) != to_sq(m) || !p.gives_check(c)) continue;
+      StateInfo s2;
+      p.do_move(c, s2);
+      const PieceType pr = raw_type_of(p.state()->capturedPiece);
+      p.steal_hand(pr);
+      const std::string v = p.sfen();
+      p.give_hand(pr);
+      p.undo_move(c);
+      if (dfpn(v, node_ms, komori::g_futile_probe_len).state == komori::NodeState::kProven) { futile = true; break; }
+    }
+    p.undo_move(m);
+    return futile;
+  };
+  std::function<AnswerLine(Position&, int, std::vector<Move>&)> build_line =
+      [&](Position& p, int remaining, std::vector<Move>& prefix) -> AnswerLine {
+    AnswerLine out;
+    if (remaining <= 0) {
+      out.ok = true;
+      out.surplus = p.hand_of(BLACK) != HAND_ZERO;
+      return out;
+    }
+    const bool or_node = remaining % 2 == 1;
+    if (or_node && remaining == 1) {
+      // 攻方の最終手: 詰ませる手を全て調べる。駒を余らせて詰む手が1つでもあれば、この変化は駒余り
+      // （玉方は攻方に持駒を全部使わせるように逃げなければならない）。解答には駒余りのない詰め手を使う。
+      std::vector<Move> clean_mates, surplus_mates;
+      for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
+        const Move m = ext.move;
+        if (!p.gives_check(m)) continue;
+        StateInfo st;
+        p.do_move(m, st);
+        const bool mate = dfpn(p.sfen(), node_ms, 1).state == komori::NodeState::kProven;
+        const bool surplus = p.hand_of(BLACK) != HAND_ZERO;
+        p.undo_move(m);
+        if (mate) (surplus ? surplus_mates : clean_mates).push_back(m);
+      }
+      if (clean_mates.empty() && surplus_mates.empty()) return out;
+      out.ok = true;
+      out.surplus = !surplus_mates.empty();
+      out.moves = {clean_mates.empty() ? surplus_mates.front() : clean_mates.front()};
+      return out;
+    }
+    if (or_node) {
+      const auto d = dfpn(p.sfen(), node_ms, remaining);
+      if (d.state != komori::NodeState::kProven || d.moves.empty()) return out;
+      const Move m = d.moves.front();
+      StateInfo st;
+      p.do_move(m, st);
+      prefix.push_back(m);
+      auto child = build_line(p, remaining - 1, prefix);
+      prefix.pop_back();
+      p.undo_move(m);
+      if (!child.ok) return out;
+      out = child;
+      out.moves.insert(out.moves.begin(), m);
+      return out;
+    }
+    // 玉方手番: 無駄合を除く各応手の正確な手数を求め、最長のものを残す
+    std::vector<Move> longest;
+    for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
+      const Move m = ext.move;
+      if (is_futile_drop(p, m)) continue;
+      StateInfo st;
+      p.do_move(m, st);
+      const auto d = dfpn(p.sfen(), node_ms, remaining - 1);
+      p.undo_move(m);
+      if (d.state == komori::NodeState::kProven && static_cast<int>(d.moves.size()) == remaining - 1) {
+        longest.push_back(m);
+      }
+    }
+    // 同手数・駒余りなしで並んだときの優先順（ReplyRank）
+    auto reply_rank = [&](Move m) { return ReplyRank(p, m); };
+    std::stable_sort(longest.begin(), longest.end(), [&](Move a, Move b) { return reply_rank(a) > reply_rank(b); });
+    std::vector<AnswerLine> lines;
+    for (const Move m : longest) {
+      StateInfo st;
+      p.do_move(m, st);
+      prefix.push_back(m);
+      auto child = build_line(p, remaining - 1, prefix);
+      prefix.pop_back();
+      p.undo_move(m);
+      if (!child.ok) continue;
+      child.moves.insert(child.moves.begin(), m);
+      lines.push_back(std::move(child));
+    }
+    if (lines.empty()) return out;
+    // 駒余りのない手順を優先する
+    std::stable_partition(lines.begin(), lines.end(), [](const AnswerLine& l) { return !l.surplus; });
+    const auto clean = std::count_if(lines.begin(), lines.end(), [](const AnswerLine& l) { return !l.surplus; });
+    // 玉方最終手（どの応手にも1手で詰む）の違いは変同として数えない
+    if (clean >= 2 && remaining > 2) {
+      std::vector<AnswerLine> same(lines.begin(), lines.begin() + clean);
+      hendou.push_back(Hendou{static_cast<int>(prefix.size()) + 1, prefix, std::move(same)});
+    }
+    return lines.front();
+  };
+
+  // 解答手順を組み立てる。組み立てられなければ df-pn の手数は誤り（無駄合判定が手数上限に依存するため、
+  // まれに短すぎる手数が返る）なので、2手ずつ長くして組み立て直す。
+  AnswerLine answer;
+  int answer_ply = mate_ply;
+  if (solved.state == komori::NodeState::kProven) {
+    for (; answer_ply <= std::max(mate_ply, komori::g_futile_probe_len) + 4; answer_ply += 2) {
+      std::vector<Move> prefix;
+      hendou.clear();
+      answer = build_line(root, answer_ply, prefix);
+      if (answer.ok) break;
+    }
+    if (answer.ok && answer_ply != mate_ply) json << ",\"lengthCorrectedFrom\":" << mate_ply;
+  }
+  if (answer.ok) {
+    json << ",\"answerPly\":" << answer.moves.size();
+    json << ",\"answer\":\"" << komori::ToString(answer.moves) << "\",\"answerSurplus\":"
+         << (answer.surplus ? "true" : "false");
+  }
+  json << ",\"hendou\":[";
+  for (std::size_t i = 0; i < hendou.size(); ++i) {
+    if (i) json << ',';
+    json << "{\"ply\":" << hendou[i].ply << ",\"prefix\":\"" << komori::ToString(hendou[i].prefix)
+         << "\",\"lines\":[";
+    for (std::size_t j = 0; j < hendou[i].lines.size(); ++j) {
+      if (j) json << ',';
+      json << '"' << komori::ToString(hendou[i].lines[j].moves) << '"';
+    }
+    json << "]}";
+  }
+  json << "]";
+
+  // 解答木: 解答手順を1本の直線でなく木で示す。
+  //   攻方手番: 残り手数以内に詰む王手を全て（無駄合は応手に数えない）
+  //   玉方手番: 無駄合を除く最長の応手。駒余りにならない応手があればそれだけ。
+  //             同じ升への合で続きが全く同じものは、最も安い駒の1つにまとめて also に並べる
+  // 各手番で解答手順の手を先頭に置き、解答手順は予算に関係なく展開する。
+  if (answer.ok && params.tree_max_nodes > 0) {
+    std::size_t tree_nodes = 0, tree_unresolved = 0;
+    bool tree_truncated = false;
+    const auto tree_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(params.tree_ms ? params.tree_ms : raw_ms);
+    auto out_of_budget = [&]() {
+      if (tree_nodes >= params.tree_max_nodes || std::chrono::steady_clock::now() >= tree_deadline) {
+        tree_truncated = true;
+        return true;
+      }
+      return false;
+    };
+    using MainIt = std::vector<Move>::const_iterator;
+    const MainIt main_end = answer.moves.cend();
+    std::function<std::vector<TreeNode>(Position&, int, MainIt)> build_tree =
+        [&](Position& p, int remaining, MainIt main_it) -> std::vector<TreeNode> {
+      const Move main_move = main_it != main_end ? *main_it : MOVE_NONE;
+      const bool or_node = remaining % 2 == 1;
+      // 候補を集める（解答手順の手を先頭に）
+      // 手と、その後の詰みまでの手数（kUnknownLen: 時間内に判定できなかった）
+      constexpr int kUnknownLen = -2;
+      std::vector<std::pair<Move, int>> cand;
+      const auto settled = [](komori::NodeState st) {
+        return st == komori::NodeState::kProven || st == komori::NodeState::kDisproven ||
+               st == komori::NodeState::kRepetition;
+      };
+      for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
+        const Move m = ext.move;
+        if (or_node && !p.gives_check(m)) continue;
+        if (!or_node && is_futile_drop(p, m)) continue;
+        StateInfo st;
+        p.do_move(m, st);
+        int len = -1;
+        if (or_node && remaining == 1) {
+          const auto st1 = dfpn(p.sfen(), node_ms, 1).state;
+          if (st1 == komori::NodeState::kProven) len = 0;
+          else if (!settled(st1)) len = kUnknownLen;
+        } else if (or_node) {
+          // 残り手数以内に詰むか。まず合駒割引の軽い探索で否定を試みる
+          const std::string s = p.sfen();
+          const auto lower = out_of_budget() ? DfpnOutcome{} : RunDfpn(s, node_ms, remaining - 1, true);
+          ++dfpn_calls;
+          if (lower.state != komori::NodeState::kDisproven && lower.state != komori::NodeState::kRepetition) {
+            const auto d = dfpn(s, node_ms, remaining - 1);
+            if (d.state == komori::NodeState::kProven && !d.moves.empty()) len = static_cast<int>(d.moves.size());
+            else if (!settled(d.state)) len = kUnknownLen;
+          }
+        } else {
+          // 玉方: 残り手数ちょうどで詰む応手が最長。詰まない・判定できない応手は木が不完全なので unknown で残す
+          const auto d = dfpn(p.sfen(), node_ms, remaining - 1);
+          if (d.state == komori::NodeState::kProven) {
+            if (static_cast<int>(d.moves.size()) == remaining - 1) len = remaining - 1;
+          } else {
+            len = kUnknownLen;
+          }
+        }
+        p.undo_move(m);
+        if (len >= 0 || len == kUnknownLen) cand.emplace_back(m, len);
+      }
+      std::stable_sort(cand.begin(), cand.end(), [&](const auto& a, const auto& b) {
+        if ((a.first == main_move) != (b.first == main_move)) return a.first == main_move;
+        if ((a.second == kUnknownLen) != (b.second == kUnknownLen)) return b.second == kUnknownLen;
+        if (or_node) return a.second < b.second;  // 短い詰みを先に
+        return ReplyRank(p, a.first) > ReplyRank(p, b.first);
+      });
+
+      std::vector<TreeNode> out;
+      for (const auto& [m, len] : cand) {
+        const bool on_main = m == main_move;
+        if (!on_main && out_of_budget()) break;
+        TreeNode n;
+        n.move = m;
+        n.mate = len;
+        ++tree_nodes;
+        if (len == kUnknownLen) {
+          n.mate = -1;
+          n.unknown = true;
+          ++tree_unresolved;
+          out.push_back(std::move(n));
+          continue;
+        }
+        StateInfo st;
+        p.do_move(m, st);
+        if (len == 0) {
+          n.surplus = p.hand_of(BLACK) != HAND_ZERO;
+        } else if (!on_main && out_of_budget()) {
+          n.cut = true;
+        } else {
+          n.next = build_tree(p, len, on_main ? main_it + 1 : main_end);
+          if (n.next.empty()) n.cut = true;
+          // 攻方の手: 玉方が駒余りを避けられないときだけ駒余り。玉方の手: 攻方が余らせて詰められれば駒余り
+          // 判定できなかった手は駒余りの判定に使わない
+          const auto is_surplus = [](const TreeNode& c) { return c.surplus || c.unknown; };
+          const auto known_surplus = [](const TreeNode& c) { return c.surplus && !c.unknown; };
+          const bool any_known =
+              std::any_of(n.next.begin(), n.next.end(), [](const TreeNode& c) { return !c.unknown; });
+          n.surplus = any_known && (or_node ? std::all_of(n.next.begin(), n.next.end(), is_surplus)
+                                            : std::any_of(n.next.begin(), n.next.end(), known_surplus));
+        }
+        p.undo_move(m);
+        out.push_back(std::move(n));
+      }
+      if (!or_node && !out.empty()) {
+        // 駒余りにならない応手があれば、駒余りになる応手は玉方は選ばない
+        if (std::any_of(out.begin(), out.end(), [](const TreeNode& c) { return !c.surplus && !c.unknown; })) {
+          out.erase(std::remove_if(out.begin(), out.end(),
+                                   [&](const TreeNode& c) { return c.surplus && c.move != main_move; }),
+                    out.end());
+        }
+        // 同じ升への合で続きが同じものをまとめる（並びは ReplyRank 順なので先頭が最も安い駒）
+        std::vector<TreeNode> merged;
+        std::vector<std::string> keys;
+        for (auto& c : out) {
+          std::string key;
+          if (is_drop(c.move) && !c.unknown) {
+            std::ostringstream os;
+            WriteTree(os, c.next);
+            key = std::to_string(static_cast<int>(to_sq(c.move))) + (c.surplus ? "s" : "") + (c.cut ? "c" : "") +
+                  os.str();
+          }
+          const auto hit = key.empty() ? keys.end() : std::find(keys.begin(), keys.end(), key);
+          if (hit != keys.end()) {
+            merged[hit - keys.begin()].also.push_back(c.move);
+          } else {
+            keys.push_back(key);
+            merged.push_back(std::move(c));
+          }
+        }
+        out = std::move(merged);
+      }
+      return out;
+    };
+    const int tree_ply = static_cast<int>(answer.moves.size());
+    const auto tree = build_tree(root, tree_ply, answer.moves.cbegin());
+    json << ",\"tree\":{\"plies\":" << tree_ply << ",\"nodes\":" << tree_nodes
+         << ",\"truncated\":" << (tree_truncated ? "true" : "false") << ",\"unresolved\":" << tree_unresolved
+         << ",\"moves\":";
+    WriteTree(json, tree);
+    json << "}";
+  }
+
+  // 作意の検査
+  std::vector<Move> intended;
+  bool intended_legal = !intended_usi.empty();
+  {
+    std::vector<StateInfo> st(intended_usi.size());
+    for (std::size_t i = 0; i < intended_usi.size(); ++i) {
+      const Move m = USI::to_move(root, intended_usi[i]);
+      if (m == MOVE_NONE) { intended_legal = false; break; }
+      intended.push_back(m);
+      root.do_move(m, st[i]);
+    }
+    std::string final_sfen = root.sfen();
+    for (auto it = intended.rbegin(); it != intended.rend(); ++it) root.undo_move(*it);
+    if (intended_legal) intended_legal = IsValidMatePath(root, intended, true, false, false);
+    if (intended_legal) {
+      // 最終局面は、応手が無いか全て無駄合であること（玉方手番で 0 手詰）
+      intended_legal = dfpn(final_sfen, node_ms, 1).state == komori::NodeState::kProven;
+    }
+    if (!intended_legal) intended.clear();
+  }
+  if (!intended_usi.empty()) {
+    json << ",\"intendedPly\":" << intended_usi.size()
+         << ",\"intendedLegal\":" << (intended_legal ? "true" : "false")
+         << ",\"sameAsIntended\":" << (intended_legal && answer.moves == intended ? "true" : "false");
+  }
+
+  // 余詰を調べる手順: 作意が正しく駒余りもなければ作意、それ以外は組み立てた解答
+  const int final_ply = answer.ok ? static_cast<int>(answer.moves.size()) : mate_ply;
+  const bool use_intended = intended_legal && static_cast<int>(intended.size()) == final_ply &&
+                            !HasSurplusAfter(root, intended);
+  const std::vector<Move>& line = use_intended ? intended : (answer.ok ? answer.moves : solved.moves);
+  int alternatives = 0, unresolved = 0;
+  json << ",\"checkedLine\":\"" << (use_intended ? "intended" : "answer") << "\",\"alternatives\":[";
+  bool first = true;
+  if (!line.empty()) {
+    std::vector<StateInfo> st(line.size());
+    for (std::size_t i = 0; i < line.size(); ++i) {
+      const bool in_range = params.alt_check_plies < 0 || static_cast<int>(i) < params.alt_check_plies;
+      const bool stopped = params.stop_at_first_alternative && alternatives + unresolved > 0;
+      if (params.check_alternatives && in_range && !stopped && i % 2 == 0 && i + 1 < line.size()) {
+        const int remaining = static_cast<int>(line.size() - i);
+        for (const auto& ext : MoveList<LEGAL_ALL>(root)) {
+          if (params.stop_at_first_alternative && alternatives + unresolved > 0) break;
+          const Move m = ext.move;
+          if (m == line[i] || !root.gives_check(m)) continue;
+          StateInfo alt_st;
+          root.do_move(m, alt_st);
+          // 残り手数以内に詰むか（無駄合は数えない）。まず合駒割引の軽い探索で否定を試みる
+          const std::string alt_sfen = root.sfen();
+          const auto lower = out_of_budget() ? DfpnOutcome{} : RunDfpn(alt_sfen, node_ms, remaining - 1, true);
+          ++dfpn_calls;
+          DfpnOutcome d;
+          if (lower.state == komori::NodeState::kDisproven || lower.state == komori::NodeState::kRepetition) {
+            d = lower;
+          } else {
+            d = dfpn(alt_sfen, node_ms, remaining - 1);
+          }
+          root.undo_move(m);
+          if (d.state == komori::NodeState::kDisproven || d.state == komori::NodeState::kRepetition) continue;
+          std::string kind;
+          int alt_len = -1;
+          // 作意と同じ升への成・不成違いは余詰ではなく非限定として扱う
+          const bool promotion_variant = !is_drop(m) && !is_drop(line[i]) && from_sq(m) == from_sq(line[i]) &&
+                                         to_sq(m) == to_sq(line[i]);
+          if (d.state != komori::NodeState::kProven) { kind = "unknown"; ++unresolved; }
+          else {
+            alt_len = static_cast<int>(d.moves.size()) + 1;
+            if (promotion_variant) kind = "promotion-nonlimited";
+            else { kind = alt_len < remaining ? "shorter" : "alternative"; ++alternatives; }
+          }
+          sum.alternatives.push_back({static_cast<int>(i) + 1, m, kind, alt_len});
+          if (!first) json << ',';
+          first = false;
+          std::vector<Move> alt_line{m};
+          alt_line.insert(alt_line.end(), d.moves.begin(), d.moves.end());
+          json << "{\"ply\":" << i + 1 << ",\"move\":\"" << USI::move(m) << "\",\"kind\":\"" << kind
+               << "\",\"matePly\":" << alt_len << ",\"line\":\"" << komori::ToString(alt_line) << "\"}";
+        }
+      }
+      root.do_move(line[i], st[i]);
+    }
+    for (auto it = line.rbegin(); it != line.rend(); ++it) root.undo_move(*it);
+  }
+  json << "]";
+  komori::g_futile_interposition = false;
+
+  const bool surplus = !line.empty() && HasSurplusAfter(root, line);
+  const bool length_ok = final_ply >= 0 && solved.min_proven && answer.ok && final_ply == mate_ply &&
+                         (intended_usi.empty() || (intended_legal && final_ply == static_cast<int>(intended.size())));
+  const bool perfect = params.check_alternatives && length_ok && alternatives == 0 && unresolved == 0 && !surplus &&
+                       !over_budget;
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start).count();
+  json << ",\"alternativeCount\":" << alternatives << ",\"unresolvedCount\":" << unresolved
+       << ",\"pieceSurplus\":" << (surplus ? "true" : "false")
+       << ",\"lengthMatchesIntended\":" << (length_ok ? "true" : "false")
+       << ",\"alternativesChecked\":" << (params.check_alternatives ? "true" : "false")
+       << ",\"perfect\":" << (perfect ? "true" : "false") << (over_budget ? ",\"overBudget\":true" : "")
+       << ",\"dfpnCalls\":" << dfpn_calls
+       << ",\"timeMs\":" << elapsed << "}";
+
+  g_tsume_gen_silent = saved_silent;
+  g_option = saved_option;
+  // 無駄合ルールで書いた置換表を通常の探索で使わないよう作り直す
+  g_searchers[0].Init(saved_option, static_cast<std::uint32_t>(Threads.size()));
+
+  sum.status = solved.state;
+  sum.mate_ply = mate_ply;
+  sum.min_proven = solved.min_proven;
+  sum.answer_ok = answer.ok;
+  sum.answer = answer.moves;
+  sum.answer_surplus = answer.surplus;
+  sum.hendou = std::move(hendou);
+  sum.alternative_count = alternatives;
+  sum.unresolved_count = unresolved;
+  sum.surplus = surplus;
+  sum.length_ok = length_ok;
+  sum.perfect = perfect;
+  sum.over_budget = over_budget;
+  sum.dfpn_calls = dfpn_calls;
+  sum.time_ms = elapsed;
+  return json.str();
+}
+
+//   user tsume_answer <部分問題1つあたりms> <全体のdf-pn ms> [作意USI手順...]
+void AnswerTsume(Position& pos, std::istringstream& is) {
+  AnswerParams params;
+  std::string arg;
+  if (is >> arg) params.node_ms = std::stoull(arg);
+  if (is >> arg) params.raw_ms = std::stoull(arg);
+  while (is >> arg) params.intended_usi.push_back(arg);
+  params.check_alternatives = g_answer_check_alternatives;
+  params.tree_max_nodes = g_tree_max_nodes;
+  params.tree_ms = g_tree_ms;
+  // RunAnswer は内部で sync_cout に書くので、ロックを取る前に結果を作る
+  const std::string json = RunAnswer(pos.sfen(), params);
+  sync_cout << "info string tsume_answer " << json << sync_endl;
+}
+
+
+// -----------------------------------------------------------------------
 // 内部ヘルパー: 指定手数の詰将棋を count 問生成して found へ追加する
 //
 // 詰将棋ルール準拠:
@@ -74,201 +929,6 @@ void PrintResult(bool is_mate_search, LoseKind kind, const std::string& pv_moves
 //   - 連続王手の千日手は攻め方の負け（repetition 検出）
 //   - 受け方は最善手で応じる（AND ノードで全回避手評価）
 // -----------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// 余剰持ち駒除去: 作意で使われなかった攻め方の持ち駒を SFEN から取り除き、
-// 受け方の予備に戻す。完全性ゲートを通過させるための前処理。
-// ---------------------------------------------------------------------------
-static std::string StripSurplusAttackerHand(
-    const std::string& sfen, Position& pos, const std::vector<Move>& solution) {
-  const Color attacker = pos.side_to_move();
-  std::vector<StateInfo> states(solution.size());
-  for (std::size_t i = 0; i < solution.size(); ++i)
-    pos.do_move(solution[i], states[i]);
-  const Hand surplus = pos.hand_of(attacker);
-  for (auto it = solution.rbegin(); it != solution.rend(); ++it)
-    pos.undo_move(*it);
-  if (surplus == 0) return sfen;  // no surplus
-
-  // Piece types with surplus counts
-  static constexpr PieceType kHandTypes[] = {PAWN, LANCE, KNIGHT, SILVER, GOLD, BISHOP, ROOK};
-  static constexpr char      kHandChars[] = {'P',  'L',   'N',    'S',    'G',  'B',    'R'};
-  int surplus_count[7]{};
-  for (int i = 0; i < 7; ++i)
-    surplus_count[i] = hand_count(surplus, kHandTypes[i]);
-
-  // Rebuild hand string with surplus attacker pieces removed
-  std::istringstream ss(sfen);
-  std::string board_str, turn, hand_str, move_num;
-  ss >> board_str >> turn >> hand_str >> move_num;
-
-  std::string new_hand;
-  if (hand_str != "-") {
-    int cnt = 0;
-    for (char c : hand_str) {
-      if (std::isdigit(static_cast<unsigned char>(c))) {
-        cnt = cnt * 10 + (c - '0'); continue;
-      }
-      int n = cnt ? cnt : 1; cnt = 0;
-      if (std::isupper(static_cast<unsigned char>(c))) {
-        // Attacker's piece: subtract surplus
-        int keep = n;
-        for (int i = 0; i < 7; ++i)
-          if (kHandChars[i] == c) { keep = std::max(0, n - surplus_count[i]); break; }
-        if (keep > 1) new_hand += std::to_string(keep);
-        if (keep > 0) new_hand += c;
-      } else {
-        // Defender's piece: keep as-is
-        if (n > 1) new_hand += std::to_string(n);
-        new_hand += c;
-      }
-    }
-  }
-  if (new_hand.empty()) new_hand = "-";
-  // 剥ぎ取った攻め方の駒を受け方持ち駒に加える（CompleteDefenderReserve は
-  // 全余剰駒を一括追加するため使わない。必要分だけ追記する）
-  for (int i = 0; i < 7; ++i) {
-    const int add = surplus_count[i];
-    if (add <= 0) continue;
-    const char lc = static_cast<char>(std::tolower(
-        static_cast<unsigned char>(kHandChars[i])));
-    if (new_hand == "-") new_hand.clear();
-    if (add > 1) new_hand += std::to_string(add);
-    new_hand += lc;
-  }
-  if (new_hand.empty()) new_hand = "-";
-  return board_str + " " + turn + " " + new_hand + " " + move_num;
-}
-// ---------------------------------------------------------------------------
-// 邪魔駒確認: 盤上の各駒（玉以外）を除いても同じ手数で詰むなら除去する
-// ---------------------------------------------------------------------------
-static komori::TsumeGeneratedProblem RemoveUnnecessaryPieces(
-    const komori::TsumeGeneratedProblem& problem, std::uint64_t time_limit_ms) {
-  std::istringstream ss(problem.sfen);
-  std::string board_str, turn, hand_str, move_num;
-  ss >> board_str >> turn >> hand_str >> move_num;
-
-  komori::detail::SfenBoard board;
-  komori::detail::ParseSfenBoard(board_str, board);
-
-  bool changed = true;
-  std::vector<std::string> current_sol = problem.solution;
-
-  while (changed) {
-    changed = false;
-    for (int r = 0; r < 9 && !changed; ++r) {
-      for (int f = 0; f < 9 && !changed; ++f) {
-        const std::string& piece = board[r][f];
-        if (piece.empty() || piece == "k" || piece == "K") continue;
-
-        auto test_board = board;
-        test_board[r][f] = "";
-        // 除去した駒を受け方持ち駒に補充して39枚制を維持
-        const std::string raw_test =
-            komori::detail::BuildSfenBoard(test_board) + " " + turn + " " + hand_str + " " + move_num;
-        const std::string test_sfen = komori::detail::CompleteDefenderReserve(raw_test, false);
-
-        Position tp; StateListPtr st(new StateList(1));
-        tp.set(test_sfen, &st->back(), Threads.main());
-        if (!komori::ValidateTsumePosition(tp).empty() || tp.in_check()) continue;
-
-        // 邪魔駒チェックは短時間で十分（邪魔駒は即座に詰み確認できる）
-        const std::uint64_t removal_limit_ms = static_cast<std::uint64_t>(100);
-        Search::LimitsType limits; limits.mate = static_cast<int>(removal_limit_ms);
-        Time.reset();
-        Threads.start_thinking(tp, st, limits, false);
-        Threads.main()->wait_for_search_finished();
-
-        if (g_search_result == komori::NodeState::kProven) {
-          const auto& bm = Searcher().BestMoves();
-          if (static_cast<int>(bm.size()) == problem.mate_in) {
-            board[r][f] = "";
-            board_str = komori::detail::BuildSfenBoard(board);
-            current_sol.clear();
-            for (const auto& m : bm) current_sol.push_back(USI::move(m));
-            changed = true;
-            sync_cout << "info string [邪魔駒] 除去: " << piece
-                      << " (" << (9 - f) << static_cast<char>('a' + r) << ")" << sync_endl;
-          }
-        }
-      }
-    }
-  }
-
-  const std::string result_raw = komori::detail::BuildSfenBoard(board) + " " + turn + " " + hand_str + " " + move_num;
-  return {komori::detail::CompleteDefenderReserve(result_raw, false),
-          problem.mate_in, current_sol, ""};
-}
-
-// ---------------------------------------------------------------------------
-// 手数伸ばし: 攻め方の盤上駒を別マスに動かして再探索、長くなれば採用
-// ---------------------------------------------------------------------------
-static komori::TsumeGeneratedProblem TryExtendMateLen(
-    const komori::TsumeGeneratedProblem& problem, int max_target,
-    std::mt19937& rng, std::uint64_t time_limit_ms) {
-  std::istringstream ss(problem.sfen);
-  std::string board_str, turn, hand_str, move_num;
-  ss >> board_str >> turn >> hand_str >> move_num;
-
-  komori::detail::SfenBoard board;
-  komori::detail::ParseSfenBoard(board_str, board);
-
-  // 攻め方の盤上駒（大文字・玉以外）を収集
-  std::vector<std::pair<int,int>> atk;
-  for (int r = 0; r < 9; ++r)
-    for (int f = 0; f < 9; ++f) {
-      const auto& p = board[r][f];
-      if (!p.empty() && std::isupper(static_cast<unsigned char>(p.back())) && p != "K")
-        atk.push_back({r, f});
-    }
-  if (atk.empty()) return problem;
-
-  komori::TsumeGeneratedProblem best = problem;
-  std::uniform_int_distribution<int> rd(0, 8), fd(0, 8);
-  std::uniform_int_distribution<int> pd(0, static_cast<int>(atk.size()) - 1);
-
-  for (int attempt = 0; attempt < 200; ++attempt) {
-    auto [pr, pf] = atk[pd(rng)];
-    const std::string piece = board[pr][pf];
-
-    int nr = -1, nf = -1;
-    for (int t = 0; t < 30; ++t) {
-      int tr = rd(rng), tf = fd(rng);
-      if (!board[tr][tf].empty()) continue;
-      if (!komori::detail::IsValidBoardPlacement(piece.back(), tr)) continue;
-      nr = tr; nf = tf; break;
-    }
-    if (nr < 0) continue;
-
-    auto test_board = board;
-    test_board[pr][pf] = "";
-    test_board[nr][nf] = piece;
-    const std::string test_sfen =
-        komori::detail::BuildSfenBoard(test_board) + " " + turn + " " + hand_str + " " + move_num;
-
-    Position tp; StateListPtr st(new StateList(1));
-    tp.set(test_sfen, &st->back(), Threads.main());
-    if (!komori::ValidateTsumePosition(tp).empty() || tp.in_check()) continue;
-
-    Search::LimitsType limits; limits.mate = static_cast<int>(time_limit_ms * 2);
-    Time.reset();
-    Threads.start_thinking(tp, st, limits, false);
-    Threads.main()->wait_for_search_finished();
-
-    if (g_search_result == komori::NodeState::kProven) {
-      const auto& bm = Searcher().BestMoves();
-      const int new_mate = static_cast<int>(bm.size());
-      if (new_mate > best.mate_in && new_mate <= max_target) {
-        std::vector<std::string> sol;
-        for (const auto& m : bm) sol.push_back(USI::move(m));
-        best = {test_sfen, new_mate, sol, ""};
-        sync_cout << "info string [手数伸ばし] " << problem.mate_in << "→" << new_mate
-                  << "手: " << test_sfen << sync_endl;
-      }
-    }
-  }
-  return best;
-}
-
 static std::string VerificationSignature(const komori::tsume::VerifyResult& r) {
   std::vector<std::string> branches, lines;
   for (const auto& b : r.attacks)
@@ -513,103 +1173,6 @@ static std::optional<komori::TsumeGeneratedProblem> TryCandidate(
   for (Move m : record.verification.principal) prob.solution.push_back(USI::move(m));
   prob.record_json = komori::tsume::ToJson(record, verify_pos);
   return prob;
-}
-
-// 2駒同時移動による類似形探索: board上の非王駒2個をそれぞれ全マスに移動して試す
-static std::optional<komori::TsumeGeneratedProblem> PerturbTwoPiece(
-    const komori::TsumeGeneratedProblem& base_problem,
-    const komori::tsume::VerifyOptions& verify_options,
-    int target_moves,
-    std::uint64_t time_limit_ms,
-    std::uint64_t budget_ms = 120'000) {  // 最大2分で打ち切り
-  const auto t0 = std::chrono::steady_clock::now();
-  std::istringstream ss(base_problem.sfen);
-  std::string board_str, turn, hand_str, move_no;
-  if (!(ss >> board_str >> turn >> hand_str >> move_no)) return std::nullopt;
-
-  komori::detail::SfenBoard board;
-  komori::detail::ParseSfenBoard(board_str, board);
-
-  // 非王盤上駒の座標収集
-  struct PiecePos { int r, f; std::string cell; bool is_attacker; char upper_ch; };
-  std::vector<PiecePos> pieces;
-  for (int r = 0; r < 9; ++r)
-    for (int f = 0; f < 9; ++f) {
-      const std::string& c = board[r][f];
-      if (c.empty()) continue;
-      const char bc = c.back();
-      const char uc = static_cast<char>(std::toupper(static_cast<unsigned char>(bc)));
-      if (uc == 'K') continue;
-      pieces.push_back({r, f, c, std::isupper(static_cast<unsigned char>(bc)), uc});
-    }
-
-  if (pieces.size() < 2) return std::nullopt;  // 2駒未満なら無意味
-
-  int cnt = 0;
-  for (std::size_t i = 0; i < pieces.size(); ++i) {
-    for (std::size_t j = i + 1; j < pieces.size(); ++j) {
-      const auto& pi = pieces[i];
-      const auto& pj = pieces[j];
-      // piとpjを盤外に出したボード
-      komori::detail::SfenBoard base = board;
-      base[pi.r][pi.f] = "";
-      base[pj.r][pj.f] = "";
-
-      for (int nr1 = 0; nr1 < 9; ++nr1) {
-        for (int nf1 = 0; nf1 < 9; ++nf1) {
-          // pi の行き所なし駒チェック
-          if (pi.is_attacker && !komori::detail::IsValidBoardPlacement(pi.upper_ch, nr1)) continue;
-          if (!pi.is_attacker) {
-            if ((pi.upper_ch=='P'||pi.upper_ch=='L') && nr1==8) continue;
-            if (pi.upper_ch=='N' && nr1>=7) continue;
-          }
-          if (!base[nr1][nf1].empty()) continue;  // 占有済みチェック(後でjも)
-
-          for (int nr2 = 0; nr2 < 9; ++nr2) {
-            for (int nf2 = 0; nf2 < 9; ++nf2) {
-              if (nr2 == nr1 && nf2 == nf1) continue;
-              // pj の行き所なし駒チェック
-              if (pj.is_attacker && !komori::detail::IsValidBoardPlacement(pj.upper_ch, nr2)) continue;
-              if (!pj.is_attacker) {
-                if ((pj.upper_ch=='P'||pj.upper_ch=='L') && nr2==8) continue;
-                if (pj.upper_ch=='N' && nr2>=7) continue;
-              }
-              if (!base[nr2][nf2].empty()) continue;
-
-              komori::detail::SfenBoard perturbed = base;
-              perturbed[nr1][nf1] = pi.cell;
-              perturbed[nr2][nf2] = pj.cell;
-
-              const std::string new_sfen = komori::detail::BuildSfenBoard(perturbed)
-                  + " " + turn + " " + hand_str + " " + move_no;
-
-              auto result = TryCandidate(new_sfen, verify_options, target_moves, time_limit_ms);
-              if (result) {
-                sync_cout << "info string [perturb2] 審美合格: "
-                          << pi.upper_ch << " →" << (9-nf1) << char('a'+nr1)
-                          << " " << pj.upper_ch << " →" << (9-nf2) << char('a'+nr2)
-                          << " " << new_sfen << sync_endl;
-                return result;
-              }
-              ++cnt;
-              if (cnt % 500 == 0) {
-                sync_cout << "info string [perturb2] 試行 " << cnt << " 候補" << sync_endl;
-                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - t0).count();
-                if (static_cast<std::uint64_t>(elapsed) >= budget_ms) {
-                  sync_cout << "info string [perturb2] 時間切れ (" << elapsed << "ms), 打ち切り"
-                            << sync_endl;
-                  return std::nullopt;
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  sync_cout << "info string [perturb2] 全組み合わせ試行済み: " << cnt << " 候補, 合格なし" << sync_endl;
-  return std::nullopt;
 }
 
 // 攻め方の持ち駒にpiece_upperを1枚追加したhand文字列を返す
@@ -1468,265 +2031,6 @@ void GenerateProblemsForMoves(int target_moves, int count,
           if (!output_file.empty()) komori::SaveTsumeProblems({*result}, output_file);
           if (static_cast<int>(found.size()) >= target_count) break;
         }
-        // Legacy code below (unreachable, kept for reference):
-        if (false) {
-        std::vector<std::string> sol;
-        for (const auto& m : best_moves) sol.push_back(USI::move(m));
-        komori::TsumeGeneratedProblem problem{sfen, mate_in, sol, ""};
-
-        const komori::TsumeGeneratedProblem seed_problem = problem;
-
-        komori::tsume::VerifyOptions verify_options;
-        verify_options.max_ply = target_moves;
-        verify_options.max_nodes = std::max<std::uint64_t>(40'000'000ULL,
-            komori::detail::ComputeNodesLimit(target_moves));
-        verify_options.double_king = false;
-
-        // 類似形探索ヘルパー: 1駒移動 → 2駒同時移動 の順で試して found に追加
-        auto try_local_search = [&](const char* reason) -> bool {
-          sync_cout << "info string [local_search] " << reason
-                    << " seed=" << seed_problem.sfen << sync_endl;
-          auto ls = PerturbAndRetry(seed_problem, verify_options, target_moves, time_limit_ms);
-          if (ls) {
-            found.push_back(*ls);
-            sync_cout << "info string [" << target_moves << "手詰め] 発見(1駒類似形) "
-                      << (static_cast<int>(found.size()) - target_count + count)
-                      << "/" << count << ": " << ls->sfen << sync_endl;
-            if (!output_file.empty()) komori::SaveTsumeProblems({*ls}, output_file);
-            return true;
-          }
-          sync_cout << "info string [local_search] 1駒近傍なし、2駒摂動を試みる" << sync_endl;
-          auto ls2 = PerturbTwoPiece(seed_problem, verify_options, target_moves, time_limit_ms);
-          if (ls2) {
-            found.push_back(*ls2);
-            sync_cout << "info string [" << target_moves << "手詰め] 発見(2駒類似形) "
-                      << (static_cast<int>(found.size()) - target_count + count)
-                      << "/" << count << ": " << ls2->sfen << sync_endl;
-            if (!output_file.empty()) komori::SaveTsumeProblems({*ls2}, output_file);
-            return true;
-          }
-          sync_cout << "info string [local_search] 近傍なし" << sync_endl;
-          return false;
-        };
-
-        // 目標手数の生候補を失わないよう、延長より先に完全検証する。
-        // 従来は未検証の延長候補で元の9手候補を上書きしていた。
-        sync_cout << "info string [raw candidate] " << mate_in << " ply: " << sfen << sync_endl;
-        // strip_verified_necessary=true → 持ち駒除去でdf-pn失敗=変化に必要=piece_surplusは偽陽性
-        bool strip_verified_necessary = false;
-        if (komori::tsume::HasSurplusAttackerHand(gen_pos, best_moves)) {
-          // 余剰持ち駒を取り除いて受け方の予備に戻し、局面を再設定する
-          const std::string stripped = StripSurplusAttackerHand(sfen, gen_pos, best_moves);
-          if (stripped.empty() || stripped == sfen) {
-            // 39枚制では剥ぎ取り失敗は正常（変化に使われる場合）→ 元局面のままEVに委ねる
-            strip_verified_necessary = true;
-          } else {
-            st.reset(new StateList(1));
-            gen_pos.set(stripped, &st->back(), Threads.main());
-            if (!komori::ValidateTsumePosition(gen_pos).empty() || gen_pos.in_check()) {
-              // 39枚制では剥ぎ取り後の位置が不正になる場合も→元局面で進める
-              strip_verified_necessary = true;
-              st.reset(new StateList(1));
-              gen_pos.set(sfen, &st->back(), Threads.main());
-            } else {
-              // 改めて df-pn で同手数確認
-              Search::LimitsType retry_limits; retry_limits.mate = static_cast<int>(time_limit_ms / 2);
-              Time.reset();
-              Threads.start_thinking(gen_pos, st, retry_limits, false);
-              Threads.main()->wait_for_search_finished();
-              if (g_search_result != komori::NodeState::kProven) {
-                // 剥ぎ取り後に詰まなくなった → 持ち駒が変化に必要。EV の surplus 判定を信用しない。
-                sync_cout << "info string [strip] re-mate failed - falling back to original pos for EV" << sync_endl;
-                strip_verified_necessary = true;
-                st.reset(new StateList(1));
-                gen_pos.set(sfen, &st->back(), Threads.main());
-                // problem.sfen/solution は既に元の値のまま
-              } else {
-                const std::vector<Move> retry_moves = Searcher().BestMoves();
-                if (static_cast<int>(retry_moves.size()) != target_moves) {
-                  sync_cout << "info string [candidate rejected] surplus stripped mate_in changed" << sync_endl;
-                  continue;
-                }
-                if (komori::tsume::HasSurplusAttackerHand(gen_pos, retry_moves)) {
-                  // 剥ぎ取り後もまだ余剰（取った駒が手に残った等）→ EV に委ねる
-                  sync_cout << "info string [strip] surplus remains - falling back to original pos for EV" << sync_endl;
-                  st.reset(new StateList(1));
-                  gen_pos.set(sfen, &st->back(), Threads.main());
-                  // problem.sfen/solution は既に元の値のまま
-                } else {
-                  // 剥ぎ取り成功 — 以降は stripped の位置を使用
-                  problem.sfen = stripped;
-                  problem.solution.clear();
-                  for (const auto& m : retry_moves) problem.solution.push_back(USI::move(m));
-                  sync_cout << "info string [strip ok] " << stripped << sync_endl;
-                }
-              }
-            }
-          }
-        }
-
-        // 邪魔駒除去前の簡易EV: 手数・限定性の早期チェック（高コストな邪魔駒除去前に棄却）
-        {
-          komori::tsume::VerifyOptions quick_opts;
-          quick_opts.max_ply = problem.mate_in;
-          quick_opts.max_nodes = std::max<std::uint64_t>(1'500'000ULL,
-              komori::detail::ComputeNodesLimit(problem.mate_in));
-          quick_opts.double_king = false;
-          Position quick_pos; StateListPtr quick_st(new StateList(1));
-          quick_pos.set(problem.sfen, &quick_st->back(), Threads.main());
-          komori::tsume::ExhaustiveVerifier quick_ev(quick_opts);
-          const auto quick_result = quick_ev.Run(quick_pos);
-          if (quick_result.complete &&
-              (quick_result.proof != komori::tsume::Proof::kMate ||
-               !quick_result.unique ||
-               quick_result.mate_ply != problem.mate_in)) {
-            sync_cout << "info string [candidate rejected quick-ev] unique="
-                      << quick_result.unique << " matePly=" << quick_result.mate_ply
-                      << " surplus=" << quick_result.piece_surplus << sync_endl;
-            continue;
-          }
-        }
-
-        // 邪魔駒確認: 不要な駒を除去して局面を簡潔に
-        problem = RemoveUnnecessaryPieces(problem, time_limit_ms);
-
-        // 邪魔駒除去後に再び余剰持ち駒が生まれた場合は改めて剥ぎ取る
-        {
-          st.reset(new StateList(1));
-          gen_pos.set(problem.sfen, &st->back(), Threads.main());
-          // 解の手順を盤面を進めながら変換（手番が交互なので根局面では全手変換不可）
-          std::vector<Move> sol_moves;
-          std::vector<StateInfo> tmp_states(problem.solution.size());
-          {
-            Position tmp; StateListPtr tmp_st(new StateList(1));
-            tmp.set(problem.sfen, &tmp_st->back(), Threads.main());
-            bool ok = true;
-            for (std::size_t si = 0; si < problem.solution.size(); ++si) {
-              const Move mv = USI::to_move(tmp, problem.solution[si]);
-              if (mv == MOVE_NONE) { ok = false; break; }
-              sol_moves.push_back(mv);
-              tmp.do_move(mv, tmp_states[si]);
-            }
-            if (!ok) sol_moves.clear();
-          }
-          if (!sol_moves.empty()) {
-            if (komori::tsume::HasSurplusAttackerHand(gen_pos, sol_moves)) {
-              const std::string stripped2 = StripSurplusAttackerHand(problem.sfen, gen_pos, sol_moves);
-              if (!stripped2.empty() && stripped2 != problem.sfen) {
-                gen_pos.set(stripped2, &st->back(), Threads.main());
-                if (komori::ValidateTsumePosition(gen_pos).empty() && !gen_pos.in_check()) {
-                  Search::LimitsType lim2; lim2.mate = static_cast<int>(time_limit_ms / 2);
-                  Time.reset();
-                  Threads.start_thinking(gen_pos, st, lim2, false);
-                  Threads.main()->wait_for_search_finished();
-                  if (g_search_result == komori::NodeState::kProven) {
-                    const auto& bm2 = Searcher().BestMoves();
-                    if (static_cast<int>(bm2.size()) == target_moves) {
-                      problem.sfen = stripped2;
-                      problem.solution.clear();
-                      for (const auto& m : bm2) problem.solution.push_back(USI::move(m));
-                      sync_cout << "info string [post-strip ok] " << stripped2 << sync_endl;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // 短手詰め事前チェック: target_moves より短い詰みがあれば早期棄却
-        if (problem.mate_in >= 5) {
-          komori::tsume::VerifyOptions short_opts;
-          short_opts.max_ply = problem.mate_in - 2;
-          short_opts.max_nodes = 300'000;
-          short_opts.double_king = false;
-          Position short_pos; StateListPtr short_st(new StateList(1));
-          short_pos.set(problem.sfen, &short_st->back(), Threads.main());
-          komori::tsume::ExhaustiveVerifier short_ev(short_opts);
-          const auto short_result = short_ev.Run(short_pos);
-          if (short_result.proof == komori::tsume::Proof::kMate) {
-            sync_cout << "info string [candidate rejected] shorter mate: "
-                      << short_result.mate_ply << "ply (expected " << problem.mate_in << ")"
-                      << sync_endl;
-            continue;
-          }
-        }
-
-        // df-pnで見つかった候補を作品検査用の全幅AND/OR探索で再検証する。
-        Position candidate; StateListPtr candidate_states(new StateList(1));
-        candidate.set(problem.sfen, &candidate_states->back(), Threads.main());
-        komori::tsume::ExhaustiveVerifier complete_verifier(verify_options);
-        auto complete_result = complete_verifier.Run(candidate);
-        // strip_verified_necessary=trueの場合、主変化で駒を使わなくても変化に必要=surplus偽陽性
-        const bool surplus = !strip_verified_necessary &&
-                             komori::tsume::HasSurplusAttackerHand(candidate, complete_result.principal);
-        if (!complete_result.complete || complete_result.proof != komori::tsume::Proof::kMate ||
-            !complete_result.unique || complete_result.mate_ply != problem.mate_in || surplus) {
-          sync_cout << "info string [candidate rejected] nodes=" << complete_result.nodes
-                    << " complete=" << complete_result.complete
-                    << " mate=" << (complete_result.proof == komori::tsume::Proof::kMate)
-                    << " unique=" << complete_result.unique
-                    << " matePly=" << complete_result.mate_ply
-                    << " surplus=" << surplus << sync_endl;
-          continue;
-        }
-
-        AnalyzeUnnecessaryPieces(problem.sfen, verify_options, complete_result);
-        if (complete_result.unnecessary_piece) {
-          sync_cout << "info string [candidate rejected] unnecessary piece" << sync_endl;
-          continue;
-        }
-        problem.sfen = CanonicalizeVerified(problem.sfen, verify_options, complete_result);
-
-        Position normalized; StateListPtr normalized_states(new StateList(1));
-        normalized.set(problem.sfen, &normalized_states->back(), Threads.main());
-        komori::tsume::ExhaustiveVerifier normalized_verifier(verify_options);
-        complete_result = normalized_verifier.Run(normalized);
-        if (!complete_result.complete || !complete_result.unique ||
-            complete_result.mate_ply != problem.mate_in) {
-          continue;
-        }
-        problem.solution.clear();
-        for (Move m : complete_result.principal) problem.solution.push_back(USI::move(m));
-        auto record = komori::tsume::MakeRecord(normalized, problem.sfen, verify_options,
-                                                std::move(complete_result));
-        if (!record.aesthetic_pass) {
-          sync_cout << "info string [candidate rejected] aesthetic gate:"
-                    << " perfect=" << record.perfect
-                    << " matePly=" << record.verification.mate_ply
-                    << " chasing=" << record.techniques.chasing_mate
-                    << " score=" << record.scores.aestheticScore
-                    << " sacr=" << record.techniques.sacrifices
-                    << " non_king_def=" << record.techniques.non_king_defences;
-          for (const auto& reason : record.aesthetic_reasons) sync_cout << ' ' << reason << ';';
-          sync_cout << sync_endl;
-          if (static_cast<int>(found.size()) < target_count)
-            try_local_search("aesthetic_reject");
-          continue;
-        } else {
-          problem.record_json = komori::tsume::ToJson(record, normalized);
-        }
-
-        // 右上チェック（正規形後）
-        komori::detail::SfenBoard cb;
-        komori::detail::ParseSfenBoard(problem.sfen.substr(0, problem.sfen.find(' ')), cb);
-        bool all_right = true, all_upper = true;
-        for (int r = 0; r < 9; ++r)
-          for (int f = 0; f < 9; ++f)
-            if (!cb[r][f].empty()) {
-              if (f > 2) all_right = false;
-              if (r > 2) all_upper = false;
-            }
-
-        found.push_back(problem);
-        sync_cout << "info string [" << problem.mate_in << "手詰め] 発見 "
-                  << (static_cast<int>(found.size()) - target_count + count)
-                  << "/" << count
-                  << (all_right ? " [右寄り]" : "") << (all_upper ? " [上寄り]" : "")
-                  << ": " << problem.sfen << sync_endl;
-        if (!output_file.empty())
-          komori::SaveTsumeProblems({problem}, output_file);
-        }  // end if (false)
       }
     }
   }
@@ -1739,6 +2043,15 @@ void GenerateProblemsForMoves(int target_moves, int count,
   // TT とオプションを元に戻す
   Searcher().Init(g_option, static_cast<std::uint32_t>(Threads.size()));
 }
+
+// 逆算による創作（user tsume_compose）。df-pn の状態を共有するのでこの名前空間の中で読み込む。
+#include "tsume_compose.ipp"
+
+/// 全幅検証で現実的に作れる手数の上限。これより長い手数は逆算（tsume_compose）で作る。
+constexpr int kExhaustiveGenerateMaxPly = 9;
+
+/// 手数ごとの1問あたりの創作時間[秒]
+int ComposeSecondsFor(int ply) { return ply <= 11 ? 300 : ply <= 17 ? 600 : 1200; }
 }  // namespace
 
 // USI拡張コマンド "user" のディスパッチャ
@@ -1760,652 +2073,6 @@ void GenerateProblemsForMoves(int target_moves, int count,
 //       output_file  : 出力ファイル (default: tsume_batch.sfen)
 //       例: user tsume_batch_generate 5 31 2 2 batch.sfen
 //           → 5,7,9,11,...,31手詰めを各2問生成
-// -----------------------------------------------------------------------
-// 完全作解答モード（df-pn ベース）
-//
-// 全幅検証（tsume_verify）は長手数で現実的な時間に終わらないため、KomoringHeights の
-// df-pn を部分問題の判定に使う。df-pn 自体は無駄合を有効な応手として数えるので、
-// その手数は詰将棋ルールの手数の上界にしかならない。そこで
-//   1. 玉方の打ち合（王手している飛び駒と玉の間への打）は、取った後に取った駒を
-//      使わずに詰むなら無駄合として応手から外す
-//   2. 玉方ノードでは残った応手の詰み手数を上界の大きい順に再帰的に求め、最長を選ぶ
-//      （上界が現在の最長以下になった時点で打ち切る）
-// として詰将棋ルールでの解を求め、作意（なければ求めた解）上の最終手以外の攻方手番で
-// 他の王手が残り手数以内に詰むかを調べて余詰を判定する。
-// -----------------------------------------------------------------------
-namespace {
-
-struct DfpnOutcome {
-  komori::NodeState state{komori::NodeState::kUnknown};
-  int len{-1};  // 証明された手数（下界モードでは合駒を2手割り引いた手数）
-  std::vector<Move> moves;
-  bool min_proven{false};
-};
-
-/// 手順が合法な詰み手順か。final_check が false なら最終局面の応手の有無は調べない。
-bool IsValidMatePath(Position& p, const std::vector<Move>& moves, bool or_root, bool no_drops = false,
-                     bool final_check = true) {
-  if (moves.size() % 2 != (or_root ? 1u : 0u)) return false;
-  std::vector<StateInfo> st(moves.size());
-  std::size_t made = 0;
-  bool valid = true;
-  for (; made < moves.size(); ++made) {
-    const Move m = moves[made];
-    const bool attacker = (made % 2 == 0) == or_root;
-    if (!p.pseudo_legal_s<true>(m) || !p.legal(m) || (attacker && !p.gives_check(m))) { valid = false; break; }
-    p.do_move(m, st[made]);
-  }
-  if (valid && final_check) {
-    // 無駄合判定中は、残る応手が王手駒と玉の間への打ち合だけなら詰み（df-pn が無駄合と判定済み）
-    const Bitboard checkers = p.checkers();
-    Bitboard between{};
-    if (checkers.pop_count() == 1) {
-      Bitboard tmp = checkers;
-      between = between_bb(p.king_square(p.side_to_move()), tmp.pop());
-    }
-    for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
-      const bool futile_drop = komori::g_futile_interposition && is_drop(ext.move) && between.test(to_sq(ext.move));
-      if (!(no_drops && is_drop(ext.move)) && !futile_drop) { valid = false; break; }
-    }
-  }
-  while (made-- > 0) p.undo_move(moves[made]);
-  return valid;
-}
-
-/// df-pn を1回実行する。max_len > 0 ならその手数以内の詰みだけを探す。
-DfpnOutcome RunDfpn(const std::string& sfen, std::uint64_t time_ms, int max_len = 0, bool no_drops = false) {
-  // no_drops: 下界モード。玉方の打ちを2手少なく数える（無駄合を除いた手数の下界）
-  komori::g_discount_defender_drops = no_drops;
-  const bool saved_futile = komori::g_futile_interposition;
-  if (no_drops) komori::g_futile_interposition = false;  // 割引モードでは無駄合判定は不要
-  g_option.max_mate_len = max_len;
-  // 合駒あり／なしで結果の意味が違うので置換表を分ける。同じモード同士では置換表を使い回す
-  // （証明は手順を並べ直して確認するので、別局面の証明が紛れても誤りにはならない）。
-  g_active_searcher = &g_searchers[no_drops ? 1 : 0];
-  Searcher().UpdateOption(g_option);
-  Position p;
-  StateListPtr states(new StateList(1));
-  p.set(sfen, &states->back(), Threads.main());
-  Search::LimitsType limits;
-  limits.mate = static_cast<int>(std::max<std::uint64_t>(1, time_ms));
-  Time.reset();
-  Threads.start_thinking(p, states, limits, false);
-  Threads.main()->wait_for_search_finished();
-  DfpnOutcome out;
-  out.state = g_search_result;
-  if (out.state == komori::NodeState::kProven && no_drops) {
-    // 下界モードでは PV を作らないので手数だけを使う
-    out.len = static_cast<int>(Searcher().ProvenLen().Len());
-    out.min_proven = Searcher().MinLengthProven();
-  } else if (out.state == komori::NodeState::kProven) {
-    out.moves = Searcher().BestMoves();
-    out.len = static_cast<int>(out.moves.size());
-    out.min_proven = Searcher().MinLengthProven();
-    // 時間切れ間際に不正な証明が返ることがあるので、手順を並べ直して詰みを確認する
-    if (!IsValidMatePath(p, out.moves, IsPosOrNode(p))) {
-      out.state = komori::NodeState::kUnknown;
-      out.moves.clear();
-      out.min_proven = false;
-    }
-  }
-  komori::g_discount_defender_drops = false;
-  komori::g_futile_interposition = saved_futile;
-  g_active_searcher = &g_searchers[0];
-  if (out.state == komori::NodeState::kUnknown) {
-    sync_cout << "info string [tsume_answer] unresolved " << sfen << " max_len=" << max_len
-              << (no_drops ? " no_drops" : "") << sync_endl;
-  }
-  return out;
-}
-
-bool HasSurplusAfter(Position& root, const std::vector<Move>& line) {
-  std::vector<StateInfo> st(line.size());
-  for (std::size_t i = 0; i < line.size(); ++i) root.do_move(line[i], st[i]);
-  const bool surplus = root.hand_of(BLACK) != HAND_ZERO;
-  for (auto it = line.rbegin(); it != line.rend(); ++it) root.undo_move(*it);
-  return surplus;
-}
-
-/// false なら tsume_answer で余詰検証（作意途中の別の王手の探索）を省き、解答だけを求める
-bool g_answer_check_alternatives = true;
-
-const char* NodeStateName(komori::NodeState s) {
-  switch (s) {
-    case komori::NodeState::kProven: return "mate";
-    case komori::NodeState::kDisproven: return "nomate";
-    case komori::NodeState::kRepetition: return "repetition";
-    default: return "unknown";
-  }
-}
-
-/// 詰将棋ルールで組み立てた解答手順
-struct AnswerLine {
-  std::vector<Move> moves;
-  bool surplus{false};  ///< 詰め上がりで攻方の持駒が余る
-  bool ok{false};       ///< 手順を組み立てられた
-};
-
-/// 変同（同手数・駒余りなしの応手が複数ある玉方手番）
-struct Hendou {
-  int ply;                       ///< 手目（1 始まり）
-  std::vector<Move> prefix;      ///< その手番までの手順
-  std::vector<AnswerLine> lines; ///< 同手数の各応手からの手順
-};
-
-/// 同手数・駒余りなしで並んだ玉方の応手の優先度（大きいほど優先）。攻方の駒を取る手（大駒ほど優先）、
-/// 次に合駒でない手、最後に安い駒の打ち合。どの合駒でも同じ手順で詰むなら解答は最も安い駒で示す
-/// （生成順のままだと飛車合が選ばれ、不自然な解答になる）。
-int ReplyRank(const Position& p, Move m) {
-  static constexpr int kValue[] = {0, 1, 2, 3, 4, 6, 7, 5, 0};  // -, 歩, 香, 桂, 銀, 角, 飛, 金, 玉
-  int rank = 0;
-  if (!is_drop(m) && p.piece_on(to_sq(m)) != NO_PIECE) {
-    const PieceType pt = raw_type_of(p.piece_on(to_sq(m)));
-    rank += 100 + kValue[pt] * 10 + (type_of(p.piece_on(to_sq(m))) != pt ? 5 : 0);
-  }
-  if (is_drop(m)) rank -= kValue[move_dropped_piece(m)];
-  else rank += 1;
-  return rank;
-}
-
-/// 解答木のノード。攻方の手の子は玉方の応手、玉方の手の子は攻方の詰め手。
-struct TreeNode {
-  Move move{MOVE_NONE};
-  int mate{0};             ///< この手を指した後、詰みまでの手数（詰め上がりの手は 0）
-  bool surplus{false};     ///< この手以降、攻方が持駒を余らせて詰められる
-  bool cut{false};         ///< 予算切れで、この手以降を展開していない
-  bool unknown{false};     ///< 時間内に詰むか判定できなかった手（mate は -1。木が不完全なことを示す）
-  std::vector<Move> also;  ///< 同じ升への別の駒の合で、続きが全く同じもの（安い順）
-  std::vector<TreeNode> next;
-};
-
-/// 解答木の予算（user tsume_answer_tree <max_nodes> [ms]）。max_nodes が 0 なら木を出力しない。
-/// ms が 0 なら tsume_answer の全体 df-pn ms を使う。解答手順（usi/answer）は予算に関係なく必ず展開する。
-std::size_t g_tree_max_nodes = 300;
-std::uint64_t g_tree_ms = 0;
-
-void WriteTree(std::ostream& os, const std::vector<TreeNode>& nodes) {
-  os << '[';
-  for (std::size_t i = 0; i < nodes.size(); ++i) {
-    if (i) os << ',';
-    const TreeNode& n = nodes[i];
-    os << "{\"usi\":\"" << USI::move(n.move) << "\",\"mate\":" << n.mate;
-    if (!n.also.empty()) {
-      os << ",\"also\":[";
-      for (std::size_t j = 0; j < n.also.size(); ++j) os << (j ? "," : "") << '"' << USI::move(n.also[j]) << '"';
-      os << ']';
-    }
-    if (n.surplus) os << ",\"surplus\":true";
-    if (n.cut) os << ",\"cut\":true";
-    if (n.unknown) os << ",\"unknown\":true";
-    if (!n.next.empty()) {
-      os << ",\"next\":";
-      WriteTree(os, n.next);
-    }
-    os << '}';
-  }
-  os << ']';
-}
-
-//   user tsume_answer <部分問題1つあたりms> <全体のdf-pn ms> [作意USI手順...]
-void AnswerTsume(Position& pos, std::istringstream& is) {
-  std::uint64_t node_ms = 3000, raw_ms = 30000;
-  std::string arg;
-  if (is >> arg) node_ms = std::stoull(arg);
-  if (is >> arg) raw_ms = std::stoull(arg);
-  std::vector<std::string> intended_usi;
-  while (is >> arg) intended_usi.push_back(arg);
-
-  const bool double_king = pos.king_square(pos.side_to_move()) != SQ_NB;
-  const std::string sfen = komori::detail::CompleteDefenderReserve(pos.sfen(), double_king);
-  std::ostringstream json;
-  json << "{\"sfen\":\"" << sfen << "\"";
-
-  Position root;
-  StateListPtr root_states(new StateList(1));
-  root.set(sfen, &root_states->back(), Threads.main());
-  if (const auto err = komori::ValidateTsumePosition(root); !err.empty()) {
-    sync_cout << "info string tsume_answer " << json.str() << ",\"status\":\"invalid\",\"error\":\""
-              << komori::tsume::detail::EscapeJson(err) << "\"}" << sync_endl;
-    return;
-  }
-
-  const auto saved_option = g_option;
-  const bool saved_silent = g_tsume_gen_silent;
-  komori::EngineOption quiet = g_option;
-  quiet.silent = true;
-  quiet.pv_interval = std::numeric_limits<std::uint64_t>::max() / 2;
-  quiet.post_search_level = komori::PostSearchLevel::kMinLength;
-  quiet.root_is_and_node_if_checked = true;
-  g_option = quiet;
-  for (auto& searcher : g_searchers) searcher.Init(quiet, static_cast<std::uint32_t>(Threads.size()));
-  g_tsume_gen_silent = true;
-
-  const auto start = std::chrono::steady_clock::now();
-  // 無駄合を応手として数えない df-pn で解く（詰将棋ルールでの最短手数・最長抵抗）
-  komori::g_futile_interposition = true;
-  std::uint64_t dfpn_calls = 0;
-  auto dfpn = [&](const std::string& s, std::uint64_t ms, int max_len) {
-    ++dfpn_calls;
-    auto out = RunDfpn(s, ms, max_len);
-    if (out.state == komori::NodeState::kUnknown) out = RunDfpn(s, ms * 4, max_len);
-    return out;
-  };
-
-  // 上限なしの探索は無駄合判定用の局面 V にも上限がなくなって遅い。そこでまず無駄合判定なしの df-pn で
-  // 手数の上界（無駄合も応手に数えた手数）を求め、その上限で無駄合判定ありの探索をする。
-  // 最短性（それより短い詰みがないこと）は MinLength の余詰探索で残り時間の範囲で証明する。
-  DfpnOutcome solved;
-  bool uncertain = false;
-  {
-    komori::g_futile_interposition = false;
-    const auto upper = RunDfpn(sfen, raw_ms / 4, 0);
-    ++dfpn_calls;
-    // 無駄合判定なしの結果（無駄合を応手に数えた不詰など）が混ざらないよう置換表を消す
-    g_searchers[0].Clear();
-    komori::g_futile_interposition = true;
-    const int bound = upper.state == komori::NodeState::kProven ? static_cast<int>(upper.moves.size()) : 0;
-    komori::g_futile_probe_len = bound > 0 ? bound : 31;  // 解答の組み立て直しの上限に使う
-    solved = dfpn(sfen, raw_ms, bound);
-    uncertain = solved.state == komori::NodeState::kProven && !solved.min_proven;
-  }
-  if (uncertain && solved.state == komori::NodeState::kProven) json << ",\"minLengthUncertain\":true";
-  const int mate_ply = solved.state == komori::NodeState::kProven ? static_cast<int>(solved.moves.size()) : -1;
-  json << ",\"status\":\"" << NodeStateName(solved.state) << "\",\"matePly\":" << mate_ply
-       << ",\"minLengthProven\":" << (solved.min_proven ? "true" : "false")
-       << ",\"usi\":\"" << komori::ToString(solved.moves) << "\"";
-
-  // 玉方は最長手順を選び、同手数なら攻方の持駒が余らない手順を選ぶ（詰将棋ルール）。
-  // df-pn の手順はこのタイブレークをしないので、玉方手番ごとに最長の応手を全て調べ直して組み立てる。
-  std::vector<Hendou> hendou;
-  // 打ち合 m（玉方手番の pos で）が無駄合か: 取って駒を返した局面が詰むか
-  auto is_futile_drop = [&](Position& p, Move m) {
-    if (!is_drop(m)) return false;
-    const Bitboard checkers = p.checkers();
-    if (checkers.pop_count() != 1) return false;
-    Bitboard tmp = checkers;
-    if (!between_bb(p.king_square(p.side_to_move()), tmp.pop()).test(to_sq(m))) return false;
-    StateInfo s1;
-    p.do_move(m, s1);
-    bool futile = false;
-    for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
-      const Move c = ext.move;
-      if (is_drop(c) || to_sq(c) != to_sq(m) || !p.gives_check(c)) continue;
-      StateInfo s2;
-      p.do_move(c, s2);
-      const PieceType pr = raw_type_of(p.state()->capturedPiece);
-      p.steal_hand(pr);
-      const std::string v = p.sfen();
-      p.give_hand(pr);
-      p.undo_move(c);
-      if (dfpn(v, node_ms, komori::g_futile_probe_len).state == komori::NodeState::kProven) { futile = true; break; }
-    }
-    p.undo_move(m);
-    return futile;
-  };
-  std::function<AnswerLine(Position&, int, std::vector<Move>&)> build_line =
-      [&](Position& p, int remaining, std::vector<Move>& prefix) -> AnswerLine {
-    AnswerLine out;
-    if (remaining <= 0) {
-      out.ok = true;
-      out.surplus = p.hand_of(BLACK) != HAND_ZERO;
-      return out;
-    }
-    const bool or_node = remaining % 2 == 1;
-    if (or_node && remaining == 1) {
-      // 攻方の最終手: 詰ませる手を全て調べる。駒を余らせて詰む手が1つでもあれば、この変化は駒余り
-      // （玉方は攻方に持駒を全部使わせるように逃げなければならない）。解答には駒余りのない詰め手を使う。
-      std::vector<Move> clean_mates, surplus_mates;
-      for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
-        const Move m = ext.move;
-        if (!p.gives_check(m)) continue;
-        StateInfo st;
-        p.do_move(m, st);
-        const bool mate = dfpn(p.sfen(), node_ms, 1).state == komori::NodeState::kProven;
-        const bool surplus = p.hand_of(BLACK) != HAND_ZERO;
-        p.undo_move(m);
-        if (mate) (surplus ? surplus_mates : clean_mates).push_back(m);
-      }
-      if (clean_mates.empty() && surplus_mates.empty()) return out;
-      out.ok = true;
-      out.surplus = !surplus_mates.empty();
-      out.moves = {clean_mates.empty() ? surplus_mates.front() : clean_mates.front()};
-      return out;
-    }
-    if (or_node) {
-      const auto d = dfpn(p.sfen(), node_ms, remaining);
-      if (d.state != komori::NodeState::kProven || d.moves.empty()) return out;
-      const Move m = d.moves.front();
-      StateInfo st;
-      p.do_move(m, st);
-      prefix.push_back(m);
-      auto child = build_line(p, remaining - 1, prefix);
-      prefix.pop_back();
-      p.undo_move(m);
-      if (!child.ok) return out;
-      out = child;
-      out.moves.insert(out.moves.begin(), m);
-      return out;
-    }
-    // 玉方手番: 無駄合を除く各応手の正確な手数を求め、最長のものを残す
-    std::vector<Move> longest;
-    for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
-      const Move m = ext.move;
-      if (is_futile_drop(p, m)) continue;
-      StateInfo st;
-      p.do_move(m, st);
-      const auto d = dfpn(p.sfen(), node_ms, remaining - 1);
-      p.undo_move(m);
-      if (d.state == komori::NodeState::kProven && static_cast<int>(d.moves.size()) == remaining - 1) {
-        longest.push_back(m);
-      }
-    }
-    // 同手数・駒余りなしで並んだときの優先順（ReplyRank）
-    auto reply_rank = [&](Move m) { return ReplyRank(p, m); };
-    std::stable_sort(longest.begin(), longest.end(), [&](Move a, Move b) { return reply_rank(a) > reply_rank(b); });
-    std::vector<AnswerLine> lines;
-    for (const Move m : longest) {
-      StateInfo st;
-      p.do_move(m, st);
-      prefix.push_back(m);
-      auto child = build_line(p, remaining - 1, prefix);
-      prefix.pop_back();
-      p.undo_move(m);
-      if (!child.ok) continue;
-      child.moves.insert(child.moves.begin(), m);
-      lines.push_back(std::move(child));
-    }
-    if (lines.empty()) return out;
-    // 駒余りのない手順を優先する
-    std::stable_partition(lines.begin(), lines.end(), [](const AnswerLine& l) { return !l.surplus; });
-    const auto clean = std::count_if(lines.begin(), lines.end(), [](const AnswerLine& l) { return !l.surplus; });
-    // 玉方最終手（どの応手にも1手で詰む）の違いは変同として数えない
-    if (clean >= 2 && remaining > 2) {
-      std::vector<AnswerLine> same(lines.begin(), lines.begin() + clean);
-      hendou.push_back(Hendou{static_cast<int>(prefix.size()) + 1, prefix, std::move(same)});
-    }
-    return lines.front();
-  };
-
-  // 解答手順を組み立てる。組み立てられなければ df-pn の手数は誤り（無駄合判定が手数上限に依存するため、
-  // まれに短すぎる手数が返る）なので、2手ずつ長くして組み立て直す。
-  AnswerLine answer;
-  int answer_ply = mate_ply;
-  if (solved.state == komori::NodeState::kProven) {
-    for (; answer_ply <= std::max(mate_ply, komori::g_futile_probe_len) + 4; answer_ply += 2) {
-      std::vector<Move> prefix;
-      hendou.clear();
-      answer = build_line(root, answer_ply, prefix);
-      if (answer.ok) break;
-    }
-    if (answer.ok && answer_ply != mate_ply) json << ",\"lengthCorrectedFrom\":" << mate_ply;
-  }
-  if (answer.ok) {
-    json << ",\"answerPly\":" << answer.moves.size();
-    json << ",\"answer\":\"" << komori::ToString(answer.moves) << "\",\"answerSurplus\":"
-         << (answer.surplus ? "true" : "false");
-  }
-  json << ",\"hendou\":[";
-  for (std::size_t i = 0; i < hendou.size(); ++i) {
-    if (i) json << ',';
-    json << "{\"ply\":" << hendou[i].ply << ",\"prefix\":\"" << komori::ToString(hendou[i].prefix)
-         << "\",\"lines\":[";
-    for (std::size_t j = 0; j < hendou[i].lines.size(); ++j) {
-      if (j) json << ',';
-      json << '"' << komori::ToString(hendou[i].lines[j].moves) << '"';
-    }
-    json << "]}";
-  }
-  json << "]";
-
-  // 解答木: 解答手順を1本の直線でなく木で示す。
-  //   攻方手番: 残り手数以内に詰む王手を全て（無駄合は応手に数えない）
-  //   玉方手番: 無駄合を除く最長の応手。駒余りにならない応手があればそれだけ。
-  //             同じ升への合で続きが全く同じものは、最も安い駒の1つにまとめて also に並べる
-  // 各手番で解答手順の手を先頭に置き、解答手順は予算に関係なく展開する。
-  if (answer.ok && g_tree_max_nodes > 0) {
-    std::size_t tree_nodes = 0, tree_unresolved = 0;
-    bool tree_truncated = false;
-    const auto tree_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(g_tree_ms ? g_tree_ms : raw_ms);
-    auto out_of_budget = [&]() {
-      if (tree_nodes >= g_tree_max_nodes || std::chrono::steady_clock::now() >= tree_deadline) {
-        tree_truncated = true;
-        return true;
-      }
-      return false;
-    };
-    using MainIt = std::vector<Move>::const_iterator;
-    const MainIt main_end = answer.moves.cend();
-    std::function<std::vector<TreeNode>(Position&, int, MainIt)> build_tree =
-        [&](Position& p, int remaining, MainIt main_it) -> std::vector<TreeNode> {
-      const Move main_move = main_it != main_end ? *main_it : MOVE_NONE;
-      const bool or_node = remaining % 2 == 1;
-      // 候補を集める（解答手順の手を先頭に）
-      // 手と、その後の詰みまでの手数（kUnknownLen: 時間内に判定できなかった）
-      constexpr int kUnknownLen = -2;
-      std::vector<std::pair<Move, int>> cand;
-      const auto settled = [](komori::NodeState st) {
-        return st == komori::NodeState::kProven || st == komori::NodeState::kDisproven ||
-               st == komori::NodeState::kRepetition;
-      };
-      for (const auto& ext : MoveList<LEGAL_ALL>(p)) {
-        const Move m = ext.move;
-        if (or_node && !p.gives_check(m)) continue;
-        if (!or_node && is_futile_drop(p, m)) continue;
-        StateInfo st;
-        p.do_move(m, st);
-        int len = -1;
-        if (or_node && remaining == 1) {
-          const auto st1 = dfpn(p.sfen(), node_ms, 1).state;
-          if (st1 == komori::NodeState::kProven) len = 0;
-          else if (!settled(st1)) len = kUnknownLen;
-        } else if (or_node) {
-          // 残り手数以内に詰むか。まず合駒割引の軽い探索で否定を試みる
-          const std::string s = p.sfen();
-          const auto lower = RunDfpn(s, node_ms, remaining - 1, true);
-          ++dfpn_calls;
-          if (lower.state != komori::NodeState::kDisproven && lower.state != komori::NodeState::kRepetition) {
-            const auto d = dfpn(s, node_ms, remaining - 1);
-            if (d.state == komori::NodeState::kProven && !d.moves.empty()) len = static_cast<int>(d.moves.size());
-            else if (!settled(d.state)) len = kUnknownLen;
-          }
-        } else {
-          // 玉方: 残り手数ちょうどで詰む応手が最長。詰まない・判定できない応手は木が不完全なので unknown で残す
-          const auto d = dfpn(p.sfen(), node_ms, remaining - 1);
-          if (d.state == komori::NodeState::kProven) {
-            if (static_cast<int>(d.moves.size()) == remaining - 1) len = remaining - 1;
-          } else {
-            len = kUnknownLen;
-          }
-        }
-        p.undo_move(m);
-        if (len >= 0 || len == kUnknownLen) cand.emplace_back(m, len);
-      }
-      std::stable_sort(cand.begin(), cand.end(), [&](const auto& a, const auto& b) {
-        if ((a.first == main_move) != (b.first == main_move)) return a.first == main_move;
-        if ((a.second == kUnknownLen) != (b.second == kUnknownLen)) return b.second == kUnknownLen;
-        if (or_node) return a.second < b.second;  // 短い詰みを先に
-        return ReplyRank(p, a.first) > ReplyRank(p, b.first);
-      });
-
-      std::vector<TreeNode> out;
-      for (const auto& [m, len] : cand) {
-        const bool on_main = m == main_move;
-        if (!on_main && out_of_budget()) break;
-        TreeNode n;
-        n.move = m;
-        n.mate = len;
-        ++tree_nodes;
-        if (len == kUnknownLen) {
-          n.mate = -1;
-          n.unknown = true;
-          ++tree_unresolved;
-          out.push_back(std::move(n));
-          continue;
-        }
-        StateInfo st;
-        p.do_move(m, st);
-        if (len == 0) {
-          n.surplus = p.hand_of(BLACK) != HAND_ZERO;
-        } else if (!on_main && out_of_budget()) {
-          n.cut = true;
-        } else {
-          n.next = build_tree(p, len, on_main ? main_it + 1 : main_end);
-          if (n.next.empty()) n.cut = true;
-          // 攻方の手: 玉方が駒余りを避けられないときだけ駒余り。玉方の手: 攻方が余らせて詰められれば駒余り
-          // 判定できなかった手は駒余りの判定に使わない
-          const auto is_surplus = [](const TreeNode& c) { return c.surplus || c.unknown; };
-          const auto known_surplus = [](const TreeNode& c) { return c.surplus && !c.unknown; };
-          const bool any_known =
-              std::any_of(n.next.begin(), n.next.end(), [](const TreeNode& c) { return !c.unknown; });
-          n.surplus = any_known && (or_node ? std::all_of(n.next.begin(), n.next.end(), is_surplus)
-                                            : std::any_of(n.next.begin(), n.next.end(), known_surplus));
-        }
-        p.undo_move(m);
-        out.push_back(std::move(n));
-      }
-      if (!or_node && !out.empty()) {
-        // 駒余りにならない応手があれば、駒余りになる応手は玉方は選ばない
-        if (std::any_of(out.begin(), out.end(), [](const TreeNode& c) { return !c.surplus && !c.unknown; })) {
-          out.erase(std::remove_if(out.begin(), out.end(),
-                                   [&](const TreeNode& c) { return c.surplus && c.move != main_move; }),
-                    out.end());
-        }
-        // 同じ升への合で続きが同じものをまとめる（並びは ReplyRank 順なので先頭が最も安い駒）
-        std::vector<TreeNode> merged;
-        std::vector<std::string> keys;
-        for (auto& c : out) {
-          std::string key;
-          if (is_drop(c.move) && !c.unknown) {
-            std::ostringstream os;
-            WriteTree(os, c.next);
-            key = std::to_string(static_cast<int>(to_sq(c.move))) + (c.surplus ? "s" : "") + (c.cut ? "c" : "") +
-                  os.str();
-          }
-          const auto hit = key.empty() ? keys.end() : std::find(keys.begin(), keys.end(), key);
-          if (hit != keys.end()) {
-            merged[hit - keys.begin()].also.push_back(c.move);
-          } else {
-            keys.push_back(key);
-            merged.push_back(std::move(c));
-          }
-        }
-        out = std::move(merged);
-      }
-      return out;
-    };
-    const int tree_ply = static_cast<int>(answer.moves.size());
-    const auto tree = build_tree(root, tree_ply, answer.moves.cbegin());
-    json << ",\"tree\":{\"plies\":" << tree_ply << ",\"nodes\":" << tree_nodes
-         << ",\"truncated\":" << (tree_truncated ? "true" : "false") << ",\"unresolved\":" << tree_unresolved
-         << ",\"moves\":";
-    WriteTree(json, tree);
-    json << "}";
-  }
-
-  // 作意の検査
-  std::vector<Move> intended;
-  bool intended_legal = !intended_usi.empty();
-  {
-    std::vector<StateInfo> st(intended_usi.size());
-    for (std::size_t i = 0; i < intended_usi.size(); ++i) {
-      const Move m = USI::to_move(root, intended_usi[i]);
-      if (m == MOVE_NONE) { intended_legal = false; break; }
-      intended.push_back(m);
-      root.do_move(m, st[i]);
-    }
-    std::string final_sfen = root.sfen();
-    for (auto it = intended.rbegin(); it != intended.rend(); ++it) root.undo_move(*it);
-    if (intended_legal) intended_legal = IsValidMatePath(root, intended, true, false, false);
-    if (intended_legal) {
-      // 最終局面は、応手が無いか全て無駄合であること（玉方手番で 0 手詰）
-      intended_legal = dfpn(final_sfen, node_ms, 1).state == komori::NodeState::kProven;
-    }
-    if (!intended_legal) intended.clear();
-  }
-  if (!intended_usi.empty()) {
-    json << ",\"intendedPly\":" << intended_usi.size()
-         << ",\"intendedLegal\":" << (intended_legal ? "true" : "false")
-         << ",\"sameAsIntended\":" << (intended_legal && answer.moves == intended ? "true" : "false");
-  }
-
-  // 余詰を調べる手順: 作意が正しく駒余りもなければ作意、それ以外は組み立てた解答
-  const int final_ply = answer.ok ? static_cast<int>(answer.moves.size()) : mate_ply;
-  const bool use_intended = intended_legal && static_cast<int>(intended.size()) == final_ply &&
-                            !HasSurplusAfter(root, intended);
-  const std::vector<Move>& line = use_intended ? intended : (answer.ok ? answer.moves : solved.moves);
-  int alternatives = 0, unresolved = 0;
-  json << ",\"checkedLine\":\"" << (use_intended ? "intended" : "answer") << "\",\"alternatives\":[";
-  bool first = true;
-  if (!line.empty()) {
-    std::vector<StateInfo> st(line.size());
-    for (std::size_t i = 0; i < line.size(); ++i) {
-      if (g_answer_check_alternatives && i % 2 == 0 && i + 1 < line.size()) {
-        const int remaining = static_cast<int>(line.size() - i);
-        for (const auto& ext : MoveList<LEGAL_ALL>(root)) {
-          const Move m = ext.move;
-          if (m == line[i] || !root.gives_check(m)) continue;
-          StateInfo alt_st;
-          root.do_move(m, alt_st);
-          // 残り手数以内に詰むか（無駄合は数えない）。まず合駒割引の軽い探索で否定を試みる
-          const std::string alt_sfen = root.sfen();
-          const auto lower = RunDfpn(alt_sfen, node_ms, remaining - 1, true);
-          ++dfpn_calls;
-          DfpnOutcome d;
-          if (lower.state == komori::NodeState::kDisproven || lower.state == komori::NodeState::kRepetition) {
-            d = lower;
-          } else {
-            d = dfpn(alt_sfen, node_ms, remaining - 1);
-          }
-          root.undo_move(m);
-          if (d.state == komori::NodeState::kDisproven || d.state == komori::NodeState::kRepetition) continue;
-          std::string kind;
-          int alt_len = -1;
-          // 作意と同じ升への成・不成違いは余詰ではなく非限定として扱う
-          const bool promotion_variant = !is_drop(m) && !is_drop(line[i]) && from_sq(m) == from_sq(line[i]) &&
-                                         to_sq(m) == to_sq(line[i]);
-          if (d.state != komori::NodeState::kProven) { kind = "unknown"; ++unresolved; }
-          else {
-            alt_len = static_cast<int>(d.moves.size()) + 1;
-            if (promotion_variant) kind = "promotion-nonlimited";
-            else { kind = alt_len < remaining ? "shorter" : "alternative"; ++alternatives; }
-          }
-          if (!first) json << ',';
-          first = false;
-          std::vector<Move> alt_line{m};
-          alt_line.insert(alt_line.end(), d.moves.begin(), d.moves.end());
-          json << "{\"ply\":" << i + 1 << ",\"move\":\"" << USI::move(m) << "\",\"kind\":\"" << kind
-               << "\",\"matePly\":" << alt_len << ",\"line\":\"" << komori::ToString(alt_line) << "\"}";
-        }
-      }
-      root.do_move(line[i], st[i]);
-    }
-    for (auto it = line.rbegin(); it != line.rend(); ++it) root.undo_move(*it);
-  }
-  json << "]";
-  komori::g_futile_interposition = false;
-
-  const bool surplus = !line.empty() && HasSurplusAfter(root, line);
-  const bool length_ok = final_ply >= 0 && solved.min_proven && answer.ok && final_ply == mate_ply &&
-                         (intended_usi.empty() || (intended_legal && final_ply == static_cast<int>(intended.size())));
-  const bool perfect = g_answer_check_alternatives && length_ok && alternatives == 0 && unresolved == 0 && !surplus;
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - start).count();
-  json << ",\"alternativeCount\":" << alternatives << ",\"unresolvedCount\":" << unresolved
-       << ",\"pieceSurplus\":" << (surplus ? "true" : "false")
-       << ",\"lengthMatchesIntended\":" << (length_ok ? "true" : "false")
-       << ",\"alternativesChecked\":" << (g_answer_check_alternatives ? "true" : "false")
-       << ",\"perfect\":" << (perfect ? "true" : "false") << ",\"dfpnCalls\":" << dfpn_calls
-       << ",\"timeMs\":" << elapsed << "}";
-
-  g_tsume_gen_silent = saved_silent;
-  g_option = saved_option;
-  // 無駄合ルールで書いた置換表を通常の探索で使わないよう作り直す
-  g_searchers[0].Init(saved_option, static_cast<std::uint32_t>(Threads.size()));
-  sync_cout << "info string tsume_answer " << json.str() << sync_endl;
-}
-
-}  // namespace
 
 void user_test(Position& pos, std::istringstream& is) {
   std::string token;
@@ -2544,6 +2211,70 @@ void user_test(Position& pos, std::istringstream& is) {
     AnswerTsume(pos, is);
     return;
   }
+  // 診断用: user dfpn_probe <max_len> <無駄合判定 0/1> <ms>
+  //   tsume_answer の部分問題と同じ設定で df-pn を1回動かし、状態と手順（検証前）を出力する
+  if (token == "dfpn_probe") {
+    int max_len = 0, futile = 1;
+    std::uint64_t ms = 1000;
+    std::string v;
+    if (is >> v) max_len = std::stoi(v);
+    if (is >> v) futile = std::stoi(v);
+    if (is >> v) ms = std::stoull(v);
+    const std::string sfen = pos.sfen();
+    std::ostringstream out;
+    {
+      compose::QuietDfpnScope scope(32);
+      komori::g_futile_interposition = futile != 0;
+      komori::g_futile_probe_len = max_len > 0 ? max_len : 31;
+      const auto d = RunDfpn(sfen, ms, max_len);
+      out << "state=" << NodeStateName(d.state) << " len=" << d.len << " minProven=" << d.min_proven
+          << " validatedPv=" << komori::ToString(d.moves) << " rawPv=" << komori::ToString(Searcher().BestMoves())
+          << " provenLen=" << Searcher().ProvenLen().Len();
+    }
+    sync_cout << "info string [dfpn_probe] " << out.str() << sync_endl;
+    return;
+  }
+
+  // user tsume_solve_nodes <ファイル>: 各作品を解く読みの量（局面数、tsume_rescore の solve と同じ測り方）を出す
+  if (token == "tsume_solve_nodes") {
+    std::string file;
+    is >> file;
+    compose::QuietDfpnScope scope(32);
+    int n = 0;
+    for (const auto& p : komori::LoadTsumeProblems(file)) {
+      const std::string sfen = komori::detail::CompleteDefenderReserve(p.sfen, false);
+      komori::g_futile_interposition = false;
+      const auto r = MeasureEffort(sfen, compose::kSolveEffortMs);
+      sync_cout << "info string [solve_nodes] " << ++n << ' ' << r.nodes << ' ' << NodeStateName(r.state) << ' '
+                << sfen << sync_endl;
+    }
+    sync_cout << "info string [solve_nodes] done " << n << sync_endl;
+    return;
+  }
+
+  // 診断用: user effort_probe <ms> <回数>  現局面で MeasureEffort を無駄合判定 0/1 × 手数上限 7/31 で回数ずつ測る
+  if (token == "effort_probe") {
+    std::uint64_t ms = 1200;
+    int reps = 3;
+    std::string v;
+    if (is >> v) ms = std::stoull(v);
+    if (is >> v) reps = std::stoi(v);
+    const std::string sfen = pos.sfen();
+    compose::QuietDfpnScope scope(32);
+    for (int futile = 0; futile < 2; ++futile)
+      for (int plen : {7, 31})
+        for (int k = 0; k < reps; ++k) {
+          komori::g_futile_interposition = futile != 0;
+          komori::g_futile_probe_len = plen;
+          const auto t0 = std::chrono::steady_clock::now();
+          const auto r = MeasureEffort(sfen, ms);
+          const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+          sync_cout << "info string [effort_probe] futile=" << futile << " plen=" << plen << " nodes=" << r.nodes
+                    << " state=" << NodeStateName(r.state) << " ms=" << el.count() << sync_endl;
+        }
+    sync_cout << "info string [effort_probe] done" << sync_endl;
+    return;
+  }
 
   if (token == "tsume_verify") {
     const bool double_king = pos.king_square(pos.side_to_move()) != SQ_NB;
@@ -2645,6 +2376,14 @@ void user_test(Position& pos, std::istringstream& is) {
       return;
     }
 
+    if (target_moves > kExhaustiveGenerateMaxPly) {
+      // 全幅検証は 11 手以上で終わらないので、df-pn で検証する逆算創作を使う
+      sync_cout << "info string [tsume_generate] " << target_moves
+                << "手は逆算創作（tsume_compose）で作ります" << sync_endl;
+      ComposeProblems(target_moves, need, output_file, compose::Theme::kAny, ComposeSecondsFor(target_moves),
+                      static_cast<std::uint32_t>(rng()));
+      return;
+    }
     g_tsume_gen_silent = true;
     GenerateProblemsForMoves(target_moves, need, rng, found, output_file);
     g_tsume_gen_silent = false;
@@ -2654,6 +2393,208 @@ void user_test(Position& pos, std::istringstream& is) {
     } else if (output_file.empty()) {
       komori::SaveTsumeProblems(found, output_file);
     }
+    return;
+  }
+
+  // -----------------------------------------------------------------------
+  // 逆算創作モード
+  // user tsume_compose <手数> [件数] [ファイル] [テーマ] [1問あたり秒] [乱数seed]
+  //   テーマ: any / sacrifice / interposition / non-promotion / discovered / limited-drop / probe
+  // -----------------------------------------------------------------------
+  // user tsume_avoid <ファイル|clear>
+  //   以降の tsume_compose で、このファイルの作品と同じ収束（最後の3・5手の形）を出にくくする。重複局面も避ける
+  // user tsume_rescore <SFENファイル> [出力jsonl] [部分問題ms=300]
+  //   既存の作品を今の審美評価（紛れと意外性を含む）で採点し直す。完全性は調べない
+  // user tsume_score <ファイル> [出力] [ms=300]: tsume_rescore と同じ審美点を、紛れの読みを測らずに速く付ける
+  if (token == "tsume_score") {
+    std::string file, out_file, t;
+    std::uint64_t ms = 300;
+    is >> file;
+    if (is >> t) out_file = t == "-" ? "" : t;
+    if (is >> t) ms = std::max<std::uint64_t>(50, std::stoull(t));
+    compose::Rescore(file, out_file, ms, false);
+    return;
+  }
+
+  if (token == "tsume_rescore") {
+    std::string file, out_file;
+    std::uint64_t ms = 300;
+    is >> file >> out_file;
+    std::string t;
+    if (is >> t) ms = std::max<std::uint64_t>(50, std::stoull(t));
+    if (out_file == "-") out_file.clear();
+    compose::Rescore(file, out_file, ms);
+    return;
+  }
+
+  // user tsume_idle <SFENファイル> [ms=600]: 各作品の遊び駒（動かず、除いても作意の手数以内に詰む駒）を数える
+  if (token == "tsume_idle") {
+    std::string file, t;
+    std::uint64_t ms = 600;
+    is >> file;
+    if (is >> t) ms = std::max<std::uint64_t>(50, std::stoull(t));
+    compose::ReportIdle(file, ms);
+    return;
+  }
+  // user tsume_idle_weight <x>: 遊び駒1枚あたりの減点（組の中の z）
+  if (token == "tsume_idle_weight") {
+    double w;
+    if (is >> w) komori::tsume::IdleWeight() = w;
+    sync_cout << "info string [tsume_idle_weight] " << komori::tsume::IdleWeight() << sync_endl;
+    return;
+  }
+  if (token == "tsume_avoid") {
+    std::string file;
+    if (!(is >> file)) {
+      sync_cout << "info string [tsume_avoid] usage: user tsume_avoid <file|clear>" << sync_endl;
+      return;
+    }
+    if (file == "clear")
+      compose::AvoidFiles().clear();
+    else
+      compose::AvoidFiles().push_back(file);
+    sync_cout << "info string [tsume_avoid] " << compose::AvoidFiles().size() << " files" << sync_endl;
+    return;
+  }
+
+  // user tsume_seeds <件数> <ファイル> [最大手数=3] [秒=600] [乱数seed] [主題=any]
+  //   乱数配置から短い完全作（金打ち以外で終わり、初形に成駒のないもの）を集める。収束テンプレートの候補探し用
+  if (token == "tsume_seeds") {
+    int count = 20, max_ply = 3, seconds = 600;
+    std::string file = "tsume_seeds.sfen", t;
+    std::uint32_t seed = std::random_device{}();
+    if (is >> t) count = std::max(1, std::stoi(t));
+    if (is >> t) file = t;
+    if (is >> t) max_ply = std::max(1, std::stoi(t));
+    if (is >> t) seconds = std::max(1, std::stoi(t));
+    if (is >> t) seed = static_cast<std::uint32_t>(std::stoul(t));
+    compose::Theme theme = compose::Theme::kAny;
+    if (is >> t && !compose::ParseTheme(t, theme)) {
+      sync_cout << "info string [tsume_seeds] unknown theme (invalid theme): " << t << sync_endl;
+      return;
+    }
+    compose::CollectSeeds(count, max_ply, file, seed, seconds, theme);
+    return;
+  }
+
+  // user tsume_dense <件数> <ファイル> [秒=600] [乱数seed] [最短手数=7] [最長手数=11] [修正回数=40]
+  //   掲載作の初形くらい駒を置いた乱数配置を解き、完全作を審美評価で選んで保存する（逆算を使わない）
+  if (token == "tsume_dense") {
+    int count = 1, seconds = 600, min_ply = 7, max_ply = 11, repair = 40;
+    std::string file = "tsume_dense.sfen", t;
+    std::uint32_t seed = std::random_device{}();
+    if (is >> t) count = std::max(1, std::stoi(t));
+    if (is >> t) file = t;
+    if (is >> t) seconds = std::max(1, std::stoi(t));
+    if (is >> t) seed = static_cast<std::uint32_t>(std::stoul(t));
+    if (is >> t) min_ply = std::max(1, std::stoi(t));
+    if (is >> t) max_ply = std::max(min_ply, std::stoi(t));
+    if (is >> t) repair = std::max(0, std::stoi(t));
+    sync_cout << "info string [tsume_dense] start count=" << count << " " << min_ply << "-" << max_ply << "ply "
+              << seconds << "s seed=" << seed << " repair=" << repair << " -> " << file << sync_endl;
+    compose::DenseSearch(count, file, seconds, seed, min_ply, max_ply, repair);
+    return;
+  }
+
+  // user tsume_improve <種ファイル> <出力ファイル> [秒=1800] [乱数seed] [最短手数=7] [最長手数=11] [保存する点=50]
+  //   種の完全作を少しずつ変えて、予想評価（審美点）の高い完全作を探す（焼きなまし）
+  // user tsume_rich <種ファイル> <出力ファイル> [秒=3600] [乱数seed] [最短=7] [最長=11] [保存点=60] [完全性を調べる見積り=55]
+  //   完全性を問わず中身の濃い詰みを辿り、見積りが高いものだけ完全性を調べて余詰を駒で消す
+  // user tsume_climb <種ファイル> <出力ファイル> [秒=3600] [最短=7] [最長=11] [保存点=60] [調べる近傍=30]
+  //   完全作の1手の変更を全て試し、一番良い完全作へ移ることを繰り返す（タブー探索）
+  if (token == "tsume_climb") {
+    std::string seed_file, file = "tsume_climb.sfen", t;
+    int seconds = 3600, min_ply = 7, max_ply = 11, verify = 30;
+    double save_score = 60;
+    is >> seed_file;
+    if (is >> t) file = t;
+    if (is >> t) seconds = std::max(1, std::stoi(t));
+    if (is >> t) min_ply = std::max(1, std::stoi(t));
+    if (is >> t) max_ply = std::max(min_ply, std::stoi(t));
+    if (is >> t) save_score = std::stod(t);
+    if (is >> t) verify = std::max(1, std::stoi(t));
+    sync_cout << "info string [tsume_climb] start " << seed_file << " -> " << file << ' ' << seconds << "s "
+              << min_ply << '-' << max_ply << "ply save>=" << save_score << " verify=" << verify << sync_endl;
+    compose::ClimbSearch(seed_file, file, seconds, min_ply, max_ply, save_score, verify);
+    return;
+  }
+
+  if (token == "tsume_rich") {
+    std::string seed_file, file = "tsume_rich.sfen", t;
+    int seconds = 3600, min_ply = 7, max_ply = 11;
+    double save_score = 60, trigger = 55;
+    std::uint32_t seed = std::random_device{}();
+    is >> seed_file;
+    if (is >> t) file = t;
+    if (is >> t) seconds = std::max(1, std::stoi(t));
+    if (is >> t) seed = static_cast<std::uint32_t>(std::stoul(t));
+    if (is >> t) min_ply = std::max(1, std::stoi(t));
+    if (is >> t) max_ply = std::max(min_ply, std::stoi(t));
+    if (is >> t) save_score = std::stod(t);
+    if (is >> t) trigger = std::stod(t);
+    sync_cout << "info string [tsume_rich] start " << seed_file << " -> " << file << ' ' << seconds << "s seed=" << seed
+              << ' ' << min_ply << '-' << max_ply << "ply save>=" << save_score << " trigger>=" << trigger << sync_endl;
+    compose::RichSearch(seed_file, file, seconds, seed, min_ply, max_ply, save_score, trigger);
+    return;
+  }
+
+  if (token == "tsume_improve") {
+    std::string seed_file, file = "tsume_improve.sfen", t;
+    int seconds = 1800, min_ply = 7, max_ply = 11;
+    double save_score = 50;
+    std::uint32_t seed = std::random_device{}();
+    is >> seed_file;
+    if (is >> t) file = t;
+    if (is >> t) seconds = std::max(1, std::stoi(t));
+    if (is >> t) seed = static_cast<std::uint32_t>(std::stoul(t));
+    if (is >> t) min_ply = std::max(1, std::stoi(t));
+    if (is >> t) max_ply = std::max(min_ply, std::stoi(t));
+    if (is >> t) save_score = std::stod(t);
+    sync_cout << "info string [tsume_improve] start " << seed_file << " -> " << file << ' ' << seconds
+              << "s seed=" << seed << ' ' << min_ply << '-' << max_ply << "ply save>=" << save_score << sync_endl;
+    compose::ImproveSearch(seed_file, file, seconds, seed, min_ply, max_ply, save_score);
+    return;
+  }
+
+  // user tsume_compose_from <種ファイル> <手数> [件数] [ファイル] [テーマ] [1問あたり秒] [乱数seed]
+  //   種ファイル（tsume_compose / tsume_generate の SFEN ファイル）の作品から逆算を続ける（長手数向け）
+  if (token == "tsume_compose" || token == "tsume_compose_from") {
+    std::vector<komori::TsumeGeneratedProblem> seed_pool;
+    if (token == "tsume_compose_from") {
+      std::string seed_file;
+      is >> seed_file;
+      seed_pool = komori::LoadTsumeProblems(seed_file);
+      if (seed_pool.empty()) {
+        sync_cout << "info string [tsume_compose] エラー (invalid seed file): 作品を読めません " << seed_file
+                  << sync_endl;
+        return;
+      }
+    }
+    int target = 11, count = 1;
+    std::string output_file = "tsume_compose.sfen", theme_name = "any", t;
+    int seconds = -1;
+    std::uint32_t seed = std::random_device{}();
+    if (is >> t) target = std::stoi(t);
+    if (is >> t) count = std::max(1, std::stoi(t));
+    if (is >> t) output_file = t;
+    if (is >> t) theme_name = t;
+    if (is >> t) seconds = std::stoi(t);  // 0 以下なら手数に応じた既定値
+    if (is >> t) seed = static_cast<std::uint32_t>(std::stoul(t));
+    compose::Theme theme;
+    if (target < 7 || target % 2 == 0) {
+      sync_cout << "info string [tsume_compose] エラー (invalid ply): 手数は7以上の奇数です" << sync_endl;
+      return;
+    }
+    if (!compose::ParseTheme(theme_name, theme)) {
+      sync_cout << "info string [tsume_compose] エラー (invalid theme): 不明なテーマ " << theme_name
+                << " (any / sacrifice / interposition / non-promotion / discovered / limited-drop / probe)"
+                << sync_endl;
+      return;
+    }
+    if (seconds <= 0) seconds = ComposeSecondsFor(target);
+    sync_cout << "info string [tsume_compose] 開始: " << target << "手 × " << count << "問 テーマ=" << theme_name
+              << " 1問あたり" << seconds << "秒 seed=" << seed << " → " << output_file << sync_endl;
+    ComposeProblems(target, count, output_file, theme, seconds, seed, seed_pool);
     return;
   }
 
@@ -2693,6 +2634,7 @@ void user_test(Position& pos, std::istringstream& is) {
 
     std::mt19937 rng(std::random_device{}());
     std::vector<komori::TsumeGeneratedProblem> all_found;
+    int total = 0;
 
     g_tsume_gen_silent = true;
 
@@ -2701,17 +2643,24 @@ void user_test(Position& pos, std::istringstream& is) {
                 << "手詰め生成開始 (時間上限: "
                 << komori::detail::ComputeTimeLimitMs(moves) << "ms/局面) =====" << sync_endl;
 
-      const std::size_t before = all_found.size();
-      GenerateProblemsForMoves(moves, count_each, rng, all_found, output_file);
-      const int got = static_cast<int>(all_found.size() - before);
+      int got = 0;
+      if (moves > kExhaustiveGenerateMaxPly) {
+        got = ComposeProblems(moves, count_each, output_file, compose::Theme::kAny, ComposeSecondsFor(moves),
+                              static_cast<std::uint32_t>(rng()));
+      } else {
+        const std::size_t before = all_found.size();
+        GenerateProblemsForMoves(moves, count_each, rng, all_found, output_file);
+        got = static_cast<int>(all_found.size() - before);
+      }
 
+      total += got;
       sync_cout << "info string [tsume_batch_generate] " << moves << "手詰め: "
                 << got << "/" << count_each << "問 完了" << sync_endl;
     }
 
     g_tsume_gen_silent = false;
 
-    sync_cout << "info string [tsume_batch_generate] 合計 " << all_found.size()
+    sync_cout << "info string [tsume_batch_generate] 合計 " << total
               << " 問生成完了" << sync_endl;
 
     if (!all_found.empty() && output_file.empty()) {
@@ -2732,6 +2681,10 @@ void user_test(Position& pos, std::istringstream& is) {
     sync_cout << "info string [user]   user tsume_extend <件数> <上限手数> <上限ノード数> <JSONLファイル>" << sync_endl;
     sync_cout << "info string [user]   user tsume_solve" << sync_endl;
     sync_cout << "info string [user]   user tsume_generate <手数> [問題数] [ファイル]" << sync_endl;
+    sync_cout << "info string [user]   user tsume_compose <手数> [問題数] [ファイル] [テーマ] [1問あたり秒] [seed]"
+              << sync_endl;
+    sync_cout << "info string [user]   user tsume_compose_from <種ファイル> <手数> [問題数] [ファイル] [テーマ] [秒] [seed]"
+              << sync_endl;
     sync_cout << "info string [user]   user tsume_batch_generate <開始手数> <終了手数> <ステップ> [各問題数] [ファイル]" << sync_endl;
   }
 }
